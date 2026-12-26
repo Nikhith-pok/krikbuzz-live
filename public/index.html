@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#070b12">
+  <meta name="description" content="Krikbuzz Live — real-time cricket match centre with AI commentary, grounded Q&A, over predictions, leaderboard, and moderated fan chat.">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <title>Krikbuzz Live · Real-Time Cricket Match Centre</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to live match</a>
+
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="/icon.svg" alt="" class="brand-icon" width="32" height="32">
+        <div>
+          <span class="brand-name">Krikbuzz<span class="brand-accent">Live</span></span>
+          <span class="brand-sub">AI Match Centre</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="conn-badge" class="status-pill status-syncing" role="status" aria-live="polite" title="WebSocket live link status">
+          <span class="status-dot"></span>
+          <span id="conn-label">SYNC</span>
+        </div>
+
+        <div id="viewers-pill" class="viewers-pill" title="Connected fans watching this match">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span id="viewers-count">0</span>
+        </div>
+
+        <button id="notif-toggle" class="icon-btn" type="button" aria-label="Toggle wicket alerts" aria-pressed="false" title="Browser wicket notifications">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+        </button>
+
+        <button id="auth-btn" class="btn btn-primary btn-sm" type="button">
+          Sign In
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="offline-banner" class="banner banner-warn hidden" role="alert">
+    You are offline — showing the cached scorecard. Live balls will catch up automatically when you reconnect.
+  </div>
+
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <main id="main-content" class="container">
+    <!-- Loading skeleton -->
+    <div id="loading-state" class="card skeleton-card" aria-busy="true">
+      <div class="skeleton sk-line w-40"></div>
+      <div class="skeleton sk-big w-60"></div>
+      <div class="skeleton sk-line w-80"></div>
+    </div>
+
+    <!-- Error state -->
+    <div id="error-state" class="card error-card hidden" role="alert">
+      <h2>Couldn't load the live match</h2>
+      <p id="error-message">Unable to reach Krikbuzz Live API.</p>
+      <button id="retry-btn" class="btn btn-primary" type="button">Retry Connection</button>
+    </div>
+
+    <!-- Main Match Experience -->
+    <div id="app-shell" class="hidden">
+      <!-- Event flash banner (FOUR / SIX / WICKET) -->
+      <div id="event-flash" class="event-flash hidden" role="status" aria-live="assertive"></div>
+
+      <!-- Hero Scoreboard -->
+      <section id="scoreboard-section" class="hero-card" aria-label="Live scoreboard"></section>
+
+      <!-- AI Innings Summary Banner (G2) -->
+      <section id="innings-summary-section" class="hidden" aria-label="AI innings summary"></section>
+
+      <!-- Admin Match Controls (visible only to admin role) -->
+      <section id="admin-panel" class="admin-panel hidden" aria-label="Admin match simulator controls"></section>
+
+      <!-- Main 2-column responsive layout -->
+      <div class="workspace-grid">
+        <!-- Left column: Feed / Scorecard / Predict -->
+        <section class="panel-col">
+          <nav class="tabs" role="tablist" aria-label="Match views">
+            <button role="tab" id="tab-feed" class="tab active" aria-selected="true" aria-controls="pane-feed" data-tab="feed">
+              Live Feed
+            </button>
+            <button role="tab" id="tab-scorecard" class="tab" aria-selected="false" aria-controls="pane-scorecard" data-tab="scorecard">
+              Scorecard
+            </button>
+            <button role="tab" id="tab-predict" class="tab" aria-selected="false" aria-controls="pane-predict" data-tab="predict">
+              Predict &amp; Rank
+            </button>
+          </nav>
+
+          <div id="pane-feed" role="tabpanel" aria-labelledby="tab-feed" class="tab-pane active">
+            <div id="feed-container" class="card feed-card"></div>
+          </div>
+
+          <div id="pane-scorecard" role="tabpanel" aria-labelledby="tab-scorecard" class="tab-pane hidden">
+            <div id="scorecard-container" class="card"></div>
+          </div>
+
+          <div id="pane-predict" role="tabpanel" aria-labelledby="tab-predict" class="tab-pane hidden">
+            <div id="predict-container" class="stack-gap"></div>
+          </div>
+        </section>
+
+        <!-- Right column: Fan Chat & Ask the Match -->
+        <aside class="side-col" aria-label="Fan chat and AI match assistant">
+          <nav class="tabs" role="tablist" aria-label="Interactive panels">
+            <button role="tab" id="stab-chat" class="tab active" aria-selected="true" aria-controls="spane-chat" data-stab="chat">
+              Fan Chat
+            </button>
+            <button role="tab" id="stab-ask" class="tab" aria-selected="false" aria-controls="spane-ask" data-stab="ask">
+              Ask the Match
+            </button>
+          </nav>
+
+          <div id="spane-chat" role="tabpanel" aria-labelledby="stab-chat" class="tab-pane active">
+            <div id="chat-container" class="card interactive-card"></div>
+          </div>
+
+          <div id="spane-ask" role="tabpanel" aria-labelledby="stab-ask" class="tab-pane hidden">
+            <div id="ask-container" class="card interactive-card"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </main>
+
+  <!-- Auth Modal -->
+  <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="auth-modal-title">Sign in to Krikbuzz Live</h2>
+        <button id="auth-modal-close" class="icon-btn" type="button" aria-label="Close sign in dialog">&times;</button>
+      </div>
+      <div class="auth-switch" role="tablist">
+        <button id="auth-tab-login" class="auth-tab active" role="tab" aria-selected="true" type="button">Log In</button>
+        <button id="auth-tab-signup" class="auth-tab" role="tab" aria-selected="false" type="button">Sign Up</button>
+      </div>
+      <form id="auth-form" class="auth-form" novalidate>
+        <div id="auth-name-group" class="form-group hidden">
+          <label for="auth-name">Full name</label>
+          <input id="auth-name" type="text" autocomplete="name" placeholder="e.g. Rohan Kapoor">
+        </div>
+        <div class="form-group">
+          <label for="auth-email">Email</label>
+          <input id="auth-email" type="email" autocomplete="email" required placeholder="you@example.com">
+        </div>
+        <div class="form-group">
+          <label for="auth-password">Password</label>
+          <input id="auth-password" type="password" autocomplete="current-password" required placeholder="Minimum 6 characters">
+        </div>
+        <div id="auth-error" class="form-error hidden" role="alert"></div>
+        <button id="auth-submit" class="btn btn-primary btn-block" type="submit">Log In</button>
+      </form>
+      <p class="auth-hint">
+        New accounts join as <strong>fan</strong>. Demo admin account is configured in <code>.env</code> (default <code>admin@krikbuzz.live</code>).
+      </p>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>Krikbuzz Live · Real-time cricket telemetry</span>
+      <span>Sequence-guaranteed WebSocket replay · Grounded AI</span>
+    </div>
+  </footer>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
