@@ -13,53 +13,11 @@ const {
   deterministicCommentary,
   generateInningsSummary,
 } = require('./ai');
-
-const TEAMS = {
-  India: {
-    batters: [
-      'Rohit Sharma',
-      'Yashasvi Jaiswal',
-      'Virat Kohli',
-      'Suryakumar Yadav',
-      'Rishabh Pant',
-      'Hardik Pandya',
-      'Ravindra Jadeja',
-      'Axar Patel',
-      'Kuldeep Yadav',
-      'Jasprit Bumrah',
-      'Mohammed Siraj',
-    ],
-    bowlers: [
-      'Jasprit Bumrah',
-      'Mohammed Siraj',
-      'Hardik Pandya',
-      'Axar Patel',
-      'Kuldeep Yadav',
-    ],
-  },
-  Australia: {
-    batters: [
-      'Travis Head',
-      'David Warner',
-      'Mitchell Marsh',
-      'Glenn Maxwell',
-      'Marcus Stoinis',
-      'Josh Inglis',
-      'Tim David',
-      'Pat Cummins',
-      'Mitchell Starc',
-      'Adam Zampa',
-      'Josh Hazlewood',
-    ],
-    bowlers: [
-      'Mitchell Starc',
-      'Josh Hazlewood',
-      'Pat Cummins',
-      'Adam Zampa',
-      'Marcus Stoinis',
-    ],
-  },
-};
+const {
+  MATCH_FIXTURES,
+  getTeamByNameOrCode,
+  getMatchMetadata,
+} = require('./teams');
 
 const WICKET_TYPES = ['caught', 'bowled', 'lbw', 'caught', 'caught', 'run out'];
 
@@ -72,13 +30,22 @@ class MatchSimulator {
     this.db = db;
     this.hub = hub;
     this.timer = null;
-    this.paused = false;
-    this.resetCountdown = 0; // Ticks to pause on match completion before starting next loop
-    this.ensureDemoMatchBootstrapped();
+    this.bgTimer = null;
+    this.bgCursor = 0;
+    this.pausedMap = new Map();
+    this.resetCountdownMap = new Map();
+    this.ensureAllMatchesBootstrapped();
   }
 
   getMatchRow(matchId) {
     return this.db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
+  }
+
+  getAllMatchIds() {
+    return this.db
+      .prepare('SELECT id FROM matches ORDER BY created_at ASC')
+      .all()
+      .map((r) => r.id);
   }
 
   getCycleBalls(matchId, cycle) {
@@ -102,8 +69,37 @@ class MatchSimulator {
     const balls = this.getCycleBalls(matchId, match.currentCycle);
     const sc = computeScorecard(match, balls);
     sc.viewers = this.hub ? this.hub.getViewerCount(matchId) : 0;
-    sc.simPaused = this.paused;
+    sc.simPaused = Boolean(this.pausedMap.get(matchId));
+    sc.meta = getMatchMetadata(matchId);
     return sc;
+  }
+
+  getRecentResults(limit = 15) {
+    return this.db
+      .prepare(
+        `SELECT match_id, cycle, title, team_a, team_a_short, team_b, team_b_short,
+                score_a, score_b, result, format, finished_at
+         FROM match_results
+         ORDER BY finished_at DESC
+         LIMIT ?`
+      )
+      .all(limit)
+      .map((r) => ({
+        matchId: r.match_id,
+        cycle: r.cycle,
+        title: r.title,
+        teamA: r.team_a,
+        teamAShort: r.team_a_short,
+        teamB: r.team_b,
+        teamBShort: r.team_b_short,
+        teamAFlag: getTeamByNameOrCode(r.team_a_short).flag,
+        teamBFlag: getTeamByNameOrCode(r.team_b_short).flag,
+        scoreA: r.score_a,
+        scoreB: r.score_b,
+        result: r.result,
+        format: r.format,
+        finishedAt: r.finished_at,
+      }));
   }
 
   getLeaderboard(matchId) {
@@ -143,82 +139,97 @@ class MatchSimulator {
     }));
   }
 
-  ensureDemoMatchBootstrapped() {
-    const match = this.getMatchRow('demo');
-    if (!match) return;
-    if (match.last_seq > 0) return;
-
-    // Pre-seed 2 full overs (12 legal balls) so the scoreboard, Ask the Match,
-    // replay feed, and leaderboard are immediately rich on first load.
-    const scripted = [
-      { runs: 1 },
-      { runs: 4 },
-      { runs: 0 },
-      { runs: 6 },
-      { extraType: 'wide', extraRuns: 1 },
-      { runs: 2 },
-      { runs: 0 },
-      // Over 2
-      { runs: 4 },
-      { runs: 1 },
-      { isWicket: true, wicketType: 'caught' },
-      { runs: 0 },
-      { runs: 2 },
-      { runs: 1 },
-    ];
-
-    for (const delivery of scripted) {
-      this.simulateBall('demo', delivery, { silent: true, skipAi: false });
-    }
-
-    // Seed sample fan predictions for overs 1, 2 (scored!) and 3 (pending!)
+  ensureAllMatchesBootstrapped() {
     const now = new Date().toISOString();
-    const insPred = this.db.prepare(
-      `INSERT OR IGNORE INTO predictions
-        (id, match_id, cycle, user_id, innings, over, bucket, actual_runs, actual_bucket, points, scored_at, created_at)
-       VALUES (?, 'demo', 1, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    const seedRows = [
-      // Over 1 had 14 runs -> bucket '11+'
-      ['seed-p1', 'usr-fan-priya', 1, '11+', 14, '11+', 10, now],
-      ['seed-p2', 'usr-fan-arjun', 1, '6-10', 14, '11+', 3, now],
-      ['seed-p3', 'usr-fan-kabir', 1, '11+', 14, '11+', 10, now],
-      ['seed-p4', 'usr-fan-ananya', 1, '0-5', 14, '11+', 0, now],
-      // Over 2 had 8 runs -> bucket '6-10'
-      ['seed-p5', 'usr-fan-priya', 2, '6-10', 8, '6-10', 10, now],
-      ['seed-p6', 'usr-fan-arjun', 2, '6-10', 8, '6-10', 10, now],
-      ['seed-p7', 'usr-fan-kabir', 2, '0-5', 8, '6-10', 3, now],
-      ['seed-p8', 'usr-fan-ananya', 2, '6-10', 8, '6-10', 10, now],
-    ];
-    for (const row of seedRows) {
-      insPred.run(...row, now);
+
+    for (const fx of MATCH_FIXTURES) {
+      const match = this.getMatchRow(fx.id);
+      if (!match || match.last_seq > 0) continue;
+
+      if (fx.id === 'demo') {
+        // Keep demo's deterministic scripted 2-over start so contract tests stay 100% consistent
+        const scripted = [
+          { runs: 1 }, { runs: 4 }, { runs: 0 }, { runs: 6 },
+          { extraType: 'wide', extraRuns: 1 }, { runs: 2 }, { runs: 0 },
+          // Over 2
+          { runs: 4 }, { runs: 1 }, { isWicket: true, wicketType: 'caught' },
+          { runs: 0 }, { runs: 2 }, { runs: 1 },
+        ];
+        for (const delivery of scripted) {
+          this.simulateBall('demo', delivery, { silent: true, skipAi: false });
+        }
+
+        const insPred = this.db.prepare(
+          `INSERT OR IGNORE INTO predictions
+            (id, match_id, cycle, user_id, innings, over, bucket, actual_runs, actual_bucket, points, scored_at, created_at)
+           VALUES (?, 'demo', 1, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        const seedRows = [
+          ['seed-p1', 'usr-fan-priya', 1, '11+', 14, '11+', 10, now],
+          ['seed-p2', 'usr-fan-arjun', 1, '6-10', 14, '11+', 3, now],
+          ['seed-p3', 'usr-fan-kabir', 1, '11+', 14, '11+', 10, now],
+          ['seed-p4', 'usr-fan-ananya', 1, '0-5', 14, '11+', 0, now],
+          ['seed-p5', 'usr-fan-priya', 2, '6-10', 8, '6-10', 10, now],
+          ['seed-p6', 'usr-fan-arjun', 2, '6-10', 8, '6-10', 10, now],
+          ['seed-p7', 'usr-fan-kabir', 2, '0-5', 8, '6-10', 3, now],
+          ['seed-p8', 'usr-fan-ananya', 2, '6-10', 8, '6-10', 10, now],
+        ];
+        for (const row of seedRows) insPred.run(...row, now);
+      } else {
+        // Pre-seed other live matches with varied realistic overs so the lobby looks vibrant immediately!
+        const legalTarget = (fx.preSeedOvers || 2) * 6;
+        let count = 0;
+        while (count < legalTarget + 10) {
+          const out = this.simulateBall(fx.id, null, { silent: true, skipAi: false });
+          if (!out) break;
+          if (out.scorecard.innings[1].legalBalls >= legalTarget) break;
+          count += 1;
+        }
+        // Seed a couple of leaderboard entries per match
+        const insPred = this.db.prepare(
+          `INSERT OR IGNORE INTO predictions
+            (id, match_id, cycle, user_id, innings, over, bucket, actual_runs, actual_bucket, points, scored_at, created_at)
+           VALUES (?, ?, 1, ?, 1, 1, ?, ?, ?, ?, ?, ?)`
+        );
+        const ov1 = this.getScorecard(fx.id)?.innings?.[1]?.oversSummary?.[0];
+        if (ov1) {
+          const bkt = ov1.runs <= 5 ? '0-5' : ov1.runs <= 10 ? '6-10' : '11+';
+          insPred.run(`seed-${fx.id}-p1`, fx.id, 'usr-fan-priya', bkt, ov1.runs, bkt, 10, now, now);
+          insPred.run(`seed-${fx.id}-p2`, fx.id, 'usr-fan-arjun', '6-10', ov1.runs, bkt, bkt === '6-10' ? 10 : 3, now, now);
+        }
+      }
     }
   }
 
   _rollRealisticDelivery() {
     const r = Math.random();
-    if (r < 0.06) {
+    if (r < 0.058) {
       return { isWicket: true, wicketType: pick(WICKET_TYPES), runs: 0 };
     }
-    if (r < 0.11) {
+    if (r < 0.105) {
       return { extraType: 'wide', extraRuns: 1, runs: 0 };
     }
-    if (r < 0.14) {
-      return { extraType: 'noball', extraRuns: 1, runs: Math.random() < 0.45 ? 4 : Math.random() < 0.5 ? 1 : 0 };
+    if (r < 0.132) {
+      return {
+        extraType: 'noball',
+        extraRuns: 1,
+        runs: Math.random() < 0.45 ? 4 : Math.random() < 0.5 ? 1 : 0,
+      };
     }
-    if (r < 0.17) {
+    if (r < 0.16) {
       return { extraType: Math.random() < 0.5 ? 'bye' : 'legbye', extraRuns: 1, runs: 0 };
     }
-    if (r < 0.40) return { runs: 0 };
-    if (r < 0.68) return { runs: 1 };
-    if (r < 0.80) return { runs: 2 };
-    if (r < 0.82) return { runs: 3 };
-    if (r < 0.93) return { runs: 4 };
+    if (r < 0.39) return { runs: 0 };
+    if (r < 0.67) return { runs: 1 };
+    if (r < 0.79) return { runs: 2 };
+    if (r < 0.81) return { runs: 3 };
+    if (r < 0.925) return { runs: 4 };
     return { runs: 6 };
   }
 
   _pickNextBatter(battingTeam, existingOut, striker, nonStriker) {
-    const roster = TEAMS[battingTeam]?.batters || TEAMS.India.batters;
+    const squad = getTeamByNameOrCode(battingTeam);
+    const roster = squad.batters;
     for (const player of roster) {
       if (player !== striker && player !== nonStriker && !existingOut.has(player)) {
         return player;
@@ -228,20 +239,21 @@ class MatchSimulator {
   }
 
   _pickBowler(bowlingTeam, overNumber) {
-    const bowlers = TEAMS[bowlingTeam]?.bowlers || TEAMS.Australia.bowlers;
+    const squad = getTeamByNameOrCode(bowlingTeam);
+    const bowlers = squad.bowlers;
     return bowlers[(overNumber - 1) % bowlers.length];
   }
 
   simulateBall(matchId = 'demo', custom = null, options = {}) {
     const matchRow = this.getMatchRow(matchId);
     if (!matchRow) return null;
-    let match = mapMatchRow(matchRow);
+    const match = mapMatchRow(matchRow);
 
     let cycle = match.currentCycle;
     let cycleBalls = this.getCycleBalls(matchId, cycle);
     let scorecard = computeScorecard(match, cycleBalls);
 
-    // If match finished, seamlessly loop into a new cycle while keeping seq monotonically increasing!
+    // Loop seamlessly into a new cycle while keeping seq monotonically increasing forever!
     if (scorecard.status === 'completed') {
       cycle += 1;
       this.db
@@ -251,6 +263,7 @@ class MatchSimulator {
       cycleBalls = [];
       scorecard = computeScorecard(match, cycleBalls);
       if (!options.silent && this.hub) {
+        scorecard.meta = getMatchMetadata(matchId);
         this.hub.broadcastEvent(matchId, {
           type: 'cycle_started',
           matchId,
@@ -269,8 +282,8 @@ class MatchSimulator {
     const over = Math.floor(activeInn.legalBalls / 6) + 1;
     const legalInCurrentOver = activeInn.legalBalls % 6;
 
-    const battingRoster = TEAMS[battingTeam]?.batters || TEAMS.India.batters;
-    const fielderRoster = TEAMS[bowlingTeam]?.batters || TEAMS.Australia.batters;
+    const battingRoster = getTeamByNameOrCode(battingTeam).batters;
+    const fielderRoster = getTeamByNameOrCode(bowlingTeam).batters;
 
     let striker = activeInn.currentStriker || battingRoster[0];
     let nonStriker = activeInn.currentNonStriker || battingRoster[1];
@@ -302,10 +315,9 @@ class MatchSimulator {
 
     const legal = isLegalDelivery(extraType);
     const totalRuns = runs + extraRuns;
-    const ballInOver = legal ? legalInCurrentOver + 1 : legalInCurrentOver + 1;
+    const ballInOver = legalInCurrentOver + 1;
     const label = formatBallBadge(runs, extraType, extraRuns, isWicket);
 
-    // Determine next striker / non-striker after delivery
     let nextStriker = batsman;
     let nextNonStriker = nonStriker;
     if (isWicket) {
@@ -343,36 +355,14 @@ class MatchSimulator {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
-          matchId,
-          nextSeq,
-          cycle,
-          innings,
-          over,
-          Math.min(6, ballInOver),
-          legal ? 1 : 0,
-          batsman,
-          nonStriker,
-          nextStriker,
-          nextNonStriker,
-          bowler,
-          runs,
-          extraType,
-          extraRuns,
-          totalRuns,
-          isWicket ? 1 : 0,
-          wicketType,
-          dismissedBatter,
-          fielder,
-          label,
-          now
+          matchId, nextSeq, cycle, innings, over, Math.min(6, ballInOver),
+          legal ? 1 : 0, batsman, nonStriker, nextStriker, nextNonStriker,
+          bowler, runs, extraType, extraRuns, totalRuns,
+          isWicket ? 1 : 0, wicketType, dismissedBatter, fielder, label, now
         );
 
-      this.db
-        .prepare('UPDATE matches SET last_seq = ? WHERE id = ?')
-        .run(nextSeq, matchId);
+      this.db.prepare('UPDATE matches SET last_seq = ? WHERE id = ?').run(nextSeq, matchId);
 
-      // Score predictions if this legal ball completed the over!
-      let scoredCount = 0;
       if (overCompleted) {
         const overTotal = this.db
           .prepare(
@@ -390,7 +380,6 @@ class MatchSimulator {
         for (const p of pendingPreds) {
           const scored = scorePrediction(p.bucket, Number(overTotal));
           updatePred.run(scored.actualRuns, scored.actualBucket, scored.points, now, p.id);
-          scoredCount += 1;
         }
       }
 
@@ -400,8 +389,6 @@ class MatchSimulator {
         .prepare('SELECT * FROM balls WHERE match_id = ? AND seq = ?')
         .get(matchId, nextSeq);
       insertedBall = mapBallRow(ballRow);
-      insertedBall._overCompleted = overCompleted;
-      insertedBall._scoredCount = scoredCount;
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
@@ -410,20 +397,43 @@ class MatchSimulator {
     const updatedBalls = [...cycleBalls, insertedBall];
     const updatedScorecard = computeScorecard(match, updatedBalls);
     updatedScorecard.viewers = this.hub ? this.hub.getViewerCount(matchId) : 0;
-    updatedScorecard.simPaused = this.paused;
+    updatedScorecard.simPaused = Boolean(this.pausedMap.get(matchId));
+    updatedScorecard.meta = getMatchMetadata(matchId);
 
     if (updatedScorecard.status === 'completed') {
-      this.resetCountdown = 4; // Give fans ~10s to savor result before next loop
+      this.resetCountdownMap.set(matchId, 4);
+      // Archive result into match_results
+      try {
+        const i1 = updatedScorecard.innings[1];
+        const i2 = updatedScorecard.innings[2];
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO match_results
+              (match_id, cycle, title, team_a, team_a_short, team_b, team_b_short, score_a, score_b, result, format, finished_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            matchId,
+            cycle,
+            match.title,
+            match.teamA,
+            match.teamAShort,
+            match.teamB,
+            match.teamBShort,
+            `${i1.runs}/${i1.wickets} (${i1.overs})`,
+            `${i2.runs}/${i2.wickets} (${i2.overs})`,
+            updatedScorecard.result || 'Match completed',
+            match.format,
+            now
+          );
+      } catch {
+        // non-fatal
+      }
     }
 
-    // Broadcast immediately — AI commentary NEVER blocks the live feed (M6a)!
     if (!options.silent && this.hub) {
-      const cleanBall = { ...insertedBall };
-      delete cleanBall._overCompleted;
-      delete cleanBall._scoredCount;
-      this.hub.broadcastBall(matchId, cleanBall, updatedScorecard);
-
-      if (insertedBall._overCompleted) {
+      this.hub.broadcastBall(matchId, insertedBall, updatedScorecard);
+      if (overCompleted) {
         this.hub.broadcastEvent(matchId, {
           type: 'leaderboard',
           matchId,
@@ -434,7 +444,6 @@ class MatchSimulator {
       }
     }
 
-    // Kick off non-blocking AI commentary generation
     if (options.silent) {
       const text = deterministicCommentary(insertedBall, updatedScorecard);
       this.db
@@ -446,8 +455,6 @@ class MatchSimulator {
       insertedBall.commentarySource = 'deterministic-grounded';
     } else if (!options.skipAi) {
       const ballSnapshot = { ...insertedBall };
-      delete ballSnapshot._overCompleted;
-      delete ballSnapshot._scoredCount;
       setImmediate(async () => {
         try {
           const comm = await generateBallCommentary(ballSnapshot, updatedScorecard);
@@ -456,7 +463,7 @@ class MatchSimulator {
               'UPDATE balls SET commentary = ?, commentary_source = ? WHERE match_id = ? AND seq = ?'
             )
             .run(comm.text, comm.source, matchId, ballSnapshot.seq);
-          if (!options.silent && this.hub) {
+          if (this.hub) {
             this.hub.broadcastEvent(matchId, {
               type: 'commentary',
               matchId,
@@ -466,12 +473,11 @@ class MatchSimulator {
             });
           }
         } catch {
-          // Commentary failure must never affect the live feed
+          // Non-blocking
         }
       });
     }
 
-    // G2: Non-blocking AI innings summary with 3 highlights when an innings completes
     const justFinishedInn = updatedScorecard.innings[innings].complete;
     if (justFinishedInn || (innings === 2 && updatedScorecard.status === 'completed')) {
       const existingSummary = this.db
@@ -491,13 +497,8 @@ class MatchSimulator {
                  VALUES (?, ?, ?, ?, ?, ?, ?)`
               )
               .run(
-                matchId,
-                cycle,
-                innings,
-                summary.summary,
-                JSON.stringify(summary.highlights),
-                summary.source,
-                new Date().toISOString()
+                matchId, cycle, innings, summary.summary,
+                JSON.stringify(summary.highlights), summary.source, new Date().toISOString()
               );
             if (!options.silent && this.hub) {
               this.hub.broadcastEvent(matchId, {
@@ -514,10 +515,7 @@ class MatchSimulator {
       }
     }
 
-    const cleanOut = { ...insertedBall };
-    delete cleanOut._overCompleted;
-    delete cleanOut._scoredCount;
-    return { ball: cleanOut, scorecard: updatedScorecard };
+    return { ball: insertedBall, scorecard: updatedScorecard };
   }
 
   simulateOver(matchId = 'demo') {
@@ -535,21 +533,39 @@ class MatchSimulator {
     };
   }
 
+  _tickMatch(matchId) {
+    if (this.pausedMap.get(matchId)) return;
+    const cd = this.resetCountdownMap.get(matchId) || 0;
+    if (cd > 0) {
+      this.resetCountdownMap.set(matchId, cd - 1);
+      return;
+    }
+    try {
+      this.simulateBall(matchId);
+    } catch (err) {
+      console.error(`[simulator:${matchId}] error:`, err.message);
+    }
+  }
+
   start() {
     if (this.timer) return;
-    this.timer = setInterval(() => {
-      if (this.paused) return;
-      if (this.resetCountdown > 0) {
-        this.resetCountdown -= 1;
-        return;
-      }
-      try {
-        this.simulateBall('demo');
-      } catch (err) {
-        console.error('[simulator] error:', err.message);
-      }
-    }, config.simIntervalMs);
+    // Always tick `demo` on the fast primary heartbeat (>= 1 ball / 2.5s)
+    this.timer = setInterval(() => this._tickMatch('demo'), config.simIntervalMs);
     if (this.timer.unref) this.timer.unref();
+
+    // Rotate through all other live matches smoothly so every card ticks live!
+    const otherMatches = this.getAllMatchIds().filter((id) => id !== 'demo');
+    if (otherMatches.length > 0) {
+      this.bgTimer = setInterval(() => {
+        // Tick 2 background matches every 1.6s so every match updates regularly
+        for (let k = 0; k < 2; k++) {
+          const id = otherMatches[this.bgCursor % otherMatches.length];
+          this.bgCursor += 1;
+          this._tickMatch(id);
+        }
+      }, 1600);
+      if (this.bgTimer.unref) this.bgTimer.unref();
+    }
   }
 
   stop() {
@@ -557,15 +573,19 @@ class MatchSimulator {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.bgTimer) {
+      clearInterval(this.bgTimer);
+      this.bgTimer = null;
+    }
   }
 
-  setPaused(paused) {
-    this.paused = Boolean(paused);
+  setPaused(paused, matchId = 'demo') {
+    this.pausedMap.set(matchId, Boolean(paused));
     if (this.hub) {
-      this.hub.broadcastEvent('demo', {
+      this.hub.broadcastEvent(matchId, {
         type: 'simulator_state',
-        matchId: 'demo',
-        paused: this.paused,
+        matchId,
+        paused: Boolean(paused),
       });
     }
   }

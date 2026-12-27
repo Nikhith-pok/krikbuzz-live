@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 const config = require('./config');
 const { hashPassword } = require('./auth');
+const { MATCH_FIXTURES, TEAMS, VENUES } = require('./teams');
 
 function createDatabase(dbPath = config.dbPath) {
   if (dbPath !== ':memory:') {
@@ -132,6 +133,24 @@ function migrate(db) {
       UNIQUE(match_id, cycle, innings),
       FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS match_results (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      match_id TEXT NOT NULL,
+      cycle INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      team_a TEXT NOT NULL,
+      team_a_short TEXT NOT NULL,
+      team_b TEXT NOT NULL,
+      team_b_short TEXT NOT NULL,
+      score_a TEXT NOT NULL,
+      score_b TEXT NOT NULL,
+      result TEXT NOT NULL,
+      format TEXT NOT NULL,
+      finished_at TEXT NOT NULL,
+      UNIQUE(match_id, cycle),
+      FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE CASCADE
+    );
   `);
 }
 
@@ -169,63 +188,76 @@ function seedDefaults(db) {
     insertFan.run(fan.id, fan.email, hashPassword('FanPass@123'), fan.name, 'fan', now);
   }
 
-  // Seed always-live demo match with id `demo`
-  db.prepare(
+  // Seed ALL 9 live matches (Men's, Women's, IPL, BBL, SA20, ODI, Test)
+  const insertMatch = db.prepare(
     `INSERT OR IGNORE INTO matches
       (id, title, short_title, venue, format, overs_per_innings, team_a, team_a_short, team_b, team_b_short, status, current_cycle, last_seq, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    'demo',
-    'India vs Australia · Live T10 Thriller',
-    'IND vs AUS',
-    'Wankhede Stadium, Mumbai',
-    'T10',
-    10,
-    'India',
-    'IND',
-    'Australia',
-    'AUS',
-    'live',
-    1,
-    0,
-    now
   );
+  for (const fx of MATCH_FIXTURES) {
+    const teamA = TEAMS[fx.teamACode];
+    const teamB = TEAMS[fx.teamBCode];
+    const venue = VENUES[fx.venueKey];
+    insertMatch.run(
+      fx.id,
+      fx.title,
+      fx.shortTitle,
+      `${venue.name}, ${venue.city.replace(/\s*[\u{1F1E6}-\u{1F1FF}]{2}/gu, '').replace(/\s*🏴.*$/u, '').trim()}`,
+      fx.format,
+      fx.oversPerInnings,
+      teamA.name,
+      teamA.shortName,
+      teamB.name,
+      teamB.shortName,
+      'live',
+      1,
+      0,
+      now
+    );
+  }
 
-  // Seed a welcoming chat message if empty
-  const chatCount = db
-    .prepare('SELECT COUNT(*) AS c FROM chat_messages WHERE match_id = ?')
-    .get('demo').c;
-  if (chatCount === 0) {
-    const insertChat = db.prepare(
-      'INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  // Seed friendly recent match results archive
+  const resCount = db.prepare('SELECT COUNT(*) AS c FROM match_results').get().c;
+  if (resCount === 0) {
+    const insRes = db.prepare(
+      `INSERT OR IGNORE INTO match_results
+        (match_id, cycle, title, team_a, team_a_short, team_b, team_b_short, score_a, score_b, result, format, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    insertChat.run(
-      crypto.randomUUID(),
-      'demo',
-      'usr-admin',
-      'Match Admin',
-      'admin',
-      'Welcome to Krikbuzz Live! Predict the next over runs bucket and drop your takes in chat.',
-      new Date(Date.now() - 45000).toISOString()
-    );
-    insertChat.run(
-      crypto.randomUUID(),
-      'demo',
-      'usr-fan-priya',
-      'Priya Sharma',
-      'fan',
-      'Wankhede pitch looks like a belter tonight! Calling 11+ on the next over.',
-      new Date(Date.now() - 25000).toISOString()
-    );
-    insertChat.run(
-      crypto.randomUUID(),
-      'demo',
-      'usr-fan-arjun',
-      'Arjun Mehta',
-      'fan',
-      'Going safe with 6-10, Bumrah and Starc bowling tight lines early.',
-      new Date(Date.now() - 12000).toISOString()
-    );
+    insRes.run('demo', 0, 'India vs Australia', 'India', 'IND', 'Australia', 'AUS', '104/3 (10.0)', '98/6 (10.0)', 'India won by 6 runs', 'T20I', new Date(Date.now() - 3600000 * 3).toISOString());
+    insRes.run('ipl-mi-csk', 0, 'Mumbai Indians vs Chennai Super Kings', 'Mumbai Indians', 'MI', 'Chennai Super Kings', 'CSK', '96/4 (10.0)', '99/5 (9.3)', 'Chennai Super Kings won by 5 wickets', 'IPL', new Date(Date.now() - 3600000 * 6).toISOString());
+    insRes.run('ind-w-aus-w', 0, 'India Women vs Australia Women', 'India Women', 'IND-W', 'Australia Women', 'AUS-W', '88/2 (10.0)', '82/5 (10.0)', 'India Women won by 6 runs', 'WT20I', new Date(Date.now() - 3600000 * 9).toISOString());
+  }
+
+  // Seed welcoming chat messages across top matches
+  const chatSeeds = [
+    { matchId: 'demo', userId: 'usr-admin', name: 'Match Admin', role: 'admin', text: 'Welcome to Krikbuzz Live! Switch between 9 live matches at the top, predict overs, and test Ask the Match.' },
+    { matchId: 'demo', userId: 'usr-fan-priya', name: 'Priya Sharma', role: 'fan', text: 'Wankhede pitch looks like a belter tonight! Calling 11+ on the next over.' },
+    { matchId: 'demo', userId: 'usr-fan-arjun', name: 'Arjun Mehta', role: 'fan', text: 'Going safe with 6-10, Bumrah and Starc bowling tight lines early.' },
+    { matchId: 'ipl-mi-csk', userId: 'usr-fan-kabir', name: 'Kabir Verma', role: 'fan', text: 'MI vs CSK El Clásico energy is unreal! Wankhede is roaring!' },
+    { matchId: 'ind-w-aus-w', userId: 'usr-fan-ananya', name: 'Ananya Iyer', role: 'fan', text: 'Smriti Mandhana timing the ball like a dream today!' },
+    { matchId: 'ipl-rcb-kkr', userId: 'usr-fan-arjun', name: 'Arjun Mehta', role: 'fan', text: 'Chinnaswamy night game — expect plenty of sixes!' },
+  ];
+  const insertChat = db.prepare(
+    'INSERT INTO chat_messages (id, match_id, user_id, user_name, user_role, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+  );
+  for (const mId of ['demo', 'ipl-mi-csk', 'ind-w-aus-w', 'ipl-rcb-kkr']) {
+    const cnt = db.prepare('SELECT COUNT(*) AS c FROM chat_messages WHERE match_id = ?').get(mId).c;
+    if (cnt === 0) {
+      chatSeeds
+        .filter((s) => s.matchId === mId)
+        .forEach((s, i) => {
+          insertChat.run(
+            crypto.randomUUID(),
+            s.matchId,
+            s.userId,
+            s.name,
+            s.role,
+            s.text,
+            new Date(Date.now() - (60000 - i * 15000)).toISOString()
+          );
+        });
+    }
   }
 }
 

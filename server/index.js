@@ -15,6 +15,7 @@ const {
   sanitizeUser,
 } = require('./auth');
 const { isValidBucket } = require('./cricket');
+const { getMatchMetadata } = require('./teams');
 const { moderateChatMessage, answerMatchQuestion } = require('./ai');
 const { SlidingWindowRateLimiter } = require('./ratelimit');
 const { NativeWebSocketServer } = require('./ws-server');
@@ -257,7 +258,7 @@ function createApp(options = {}) {
       return sendJson(res, 200, { user });
     }
 
-    // 5. Matches list
+    // 5. Matches list (enriched with flags, series, toss, venue, weather, winProb!)
     if (method === 'GET' && pathname === '/api/matches') {
       const rows = db.prepare('SELECT * FROM matches ORDER BY created_at ASC').all();
       const matches = rows.map((row) => {
@@ -265,11 +266,18 @@ function createApp(options = {}) {
         const sc = simulator.getScorecard(m.id);
         return {
           ...m,
+          meta: getMatchMetadata(m.id),
           scorecard: sc,
           viewers: hub.getViewerCount(m.id),
         };
       });
       return sendJson(res, 200, { matches });
+    }
+
+    // 5b. Completed match results archive
+    if (method === 'GET' && pathname === '/api/results') {
+      const limit = Math.max(1, Math.min(50, Number(url.searchParams.get('limit') || 15)));
+      return sendJson(res, 200, { results: simulator.getRecentResults(limit) });
     }
 
     // Match-scoped routes
@@ -289,7 +297,13 @@ function createApp(options = {}) {
         const user = getAuthUser(req);
         const summaries = getSummaries(matchId, scorecard.cycle);
         const predictions = user ? getUserPredictions(matchId, scorecard.cycle, user.id) : [];
-        return sendJson(res, 200, { match, scorecard, summaries, predictions });
+        return sendJson(res, 200, {
+          match,
+          meta: getMatchMetadata(matchId),
+          scorecard,
+          summaries,
+          predictions,
+        });
       }
 
       // GET /api/matches/:id/balls?since=<seq>
@@ -549,11 +563,11 @@ function createApp(options = {}) {
         const body = await readJsonBody(req);
         const action = String(body.action || '').toLowerCase();
         if (action === 'pause') {
-          simulator.setPaused(true);
+          simulator.setPaused(true, matchId);
           return sendJson(res, 200, { paused: true });
         }
         if (action === 'resume') {
-          simulator.setPaused(false);
+          simulator.setPaused(false, matchId);
           return sendJson(res, 200, { paused: false });
         }
         if (action === 'next-over') {

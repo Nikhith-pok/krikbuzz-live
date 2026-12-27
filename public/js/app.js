@@ -8,7 +8,11 @@ import {
   getCachedScorecard,
 } from './api.js';
 import {
+  renderTickerStrip,
+  renderHubView,
   renderScoreboard,
+  renderWinProb,
+  renderConditionsCard,
   renderInningsSummaries,
   renderAdminPanel,
   renderFeed,
@@ -18,13 +22,22 @@ import {
   renderChatMessages,
   renderAskShell,
   renderAskHistory,
+  renderPlayerModal,
+  renderRankingsView,
 } from './components.js';
 import { isEnabled as alertsEnabled, toggleWicketAlerts, notifyWicket } from './notifications.js';
 import { startVoiceCapture } from './voice.js';
 
-const MATCH_ID = 'demo';
-
 const state = {
+  view: 'hub', // 'hub' | 'match' | 'rankings'
+  hubFilter: 'all',
+  tableKey: 'wtc',
+  rGender: 'men',
+  rFormat: 't20i',
+  rCat: 'batting',
+  matches: [],
+  results: [],
+  activeMatchId: 'demo',
   user: getStoredUser(),
   scorecard: null,
   balls: [],
@@ -35,19 +48,22 @@ const state = {
   askHistory: [],
   isAsking: false,
   selectedInnings: 1,
-  lastSeq: 0,
+  xiOpen: false,
+  lastSeqByMatch: {},
   highlightSeq: null,
   predictError: null,
   authMode: 'login',
   ws: null,
+  wsMatchId: null,
   reconnectAttempts: 0,
   reconnectTimer: null,
+  matchesPollTimer: null,
   voiceRec: null,
 };
 
 const el = (id) => document.getElementById(id);
 
-function showToast(message, kind = 'info', duration = 3500) {
+function showToast(message, kind = 'info', duration = 3400) {
   const container = el('toast-container');
   const div = document.createElement('div');
   div.className = `toast toast-${kind}`;
@@ -66,35 +82,33 @@ function setConnectionStatus(status, label) {
   el('conn-label').textContent = label;
 }
 
-function flashEvent(ball) {
-  const flash = el('event-flash');
+function showBallOverlay(ball) {
+  const ov = el('ball-overlay');
   let text = '';
   let cls = '';
   if (ball.isWicket) {
-    text = `WICKET! ${ball.dismissedBatter || ball.batsman} is out!`;
-    cls = 'flash-wicket';
+    text = `🚨 WICKET! ${ball.dismissedBatter || ball.batsman}`;
+    cls = 'overlay-wicket';
   } else if (ball.runs === 6 && ball.extraType !== 'bye' && ball.extraType !== 'legbye') {
-    text = `SIX! ${ball.batsman} sends it into the stands!`;
-    cls = 'flash-six';
+    text = `🔥 SIX! ${ball.batsman}`;
+    cls = 'overlay-six';
   } else if (ball.runs === 4 && ball.extraType !== 'bye' && ball.extraType !== 'legbye') {
-    text = `FOUR! ${ball.batsman} pierces the gap!`;
-    cls = 'flash-four';
+    text = `💥 FOUR! ${ball.batsman}`;
+    cls = 'overlay-four';
   } else {
     return;
   }
-  flash.textContent = text;
-  flash.className = `event-flash ${cls}`;
-  clearTimeout(flash._timer);
-  flash._timer = setTimeout(() => {
-    flash.classList.add('hidden');
-  }, 2400);
+  ov.textContent = text;
+  ov.className = `ball-overlay ${cls}`;
+  clearTimeout(ov._timer);
+  ov._timer = setTimeout(() => ov.classList.add('hidden'), 2200);
 }
 
 function updateAuthButton() {
   const btn = el('auth-btn');
   if (state.user) {
-    const roleTag = state.user.role === 'admin' ? ' · Admin' : '';
-    btn.textContent = `${state.user.name.split(' ')[0]}${roleTag} (Log Out)`;
+    const badge = state.user.role === 'admin' ? '👑 ' : '🏏 ';
+    btn.textContent = `${badge}${state.user.name.split(' ')[0]} · Out`;
     btn.className = 'btn btn-sm';
   } else {
     btn.textContent = 'Sign In';
@@ -109,17 +123,47 @@ function updateNotifButton() {
   btn.setAttribute('aria-pressed', active ? 'true' : 'false');
 }
 
-function renderAll() {
-  updateAuthButton();
-  updateNotifButton();
+function syncNavHighlight() {
+  document.querySelectorAll('.nav-pill').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-view') === state.view);
+  });
+  document.querySelectorAll('.bnav-btn').forEach((b) => {
+    const key = b.getAttribute('data-bnav');
+    const active =
+      (state.view === 'hub' && key === 'hub') ||
+      (state.view === 'rankings' && key === 'rankings') ||
+      (state.view === 'match' && key === 'live');
+    b.classList.toggle('active', active);
+  });
+}
 
-  if (state.scorecard) {
-    el('scoreboard-section').innerHTML = renderScoreboard(state.scorecard);
-    el('viewers-count').textContent = String(state.scorecard.viewers ?? 0);
-    if (state.scorecard.currentInnings === 2 && state.scorecard.innings?.[2]?.batting?.length > 0 && state.selectedInnings !== 1 && state.selectedInnings !== 2) {
-      state.selectedInnings = 2;
-    }
-  }
+function showView(view) {
+  state.view = view;
+  el('view-hub').classList.toggle('hidden', view !== 'hub');
+  el('view-match').classList.toggle('hidden', view !== 'match');
+  el('view-rankings').classList.toggle('hidden', view !== 'rankings');
+  syncNavHighlight();
+  renderCurrentView();
+}
+
+function renderTicker() {
+  el('ticker-strip').innerHTML = renderTickerStrip(
+    state.matches,
+    state.view === 'match' ? state.activeMatchId : null
+  );
+}
+
+function renderMatchCentre() {
+  if (!state.scorecard) return;
+  el('scoreboard-section').innerHTML = renderScoreboard(state.scorecard);
+  el('active-match-format').textContent = state.scorecard.format || 'T20I';
+  el('viewers-count').textContent = String(state.scorecard.viewers ?? 0);
+
+  const wp = el('winprob-section');
+  wp.innerHTML = renderWinProb(state.scorecard);
+  wp.classList.remove('hidden');
+
+  el('conditions-section').innerHTML = renderConditionsCard(state.scorecard, state.xiOpen);
 
   const sumSection = el('innings-summary-section');
   if (state.summaries.length > 0) {
@@ -148,6 +192,29 @@ function renderAll() {
   });
 }
 
+function renderCurrentView() {
+  updateAuthButton();
+  updateNotifButton();
+  renderTicker();
+
+  if (state.view === 'hub') {
+    el('hub-container').innerHTML = renderHubView({
+      matches: state.matches,
+      results: state.results,
+      filter: state.hubFilter,
+    });
+  } else if (state.view === 'match') {
+    renderMatchCentre();
+  } else if (state.view === 'rankings') {
+    el('rankings-container').innerHTML = renderRankingsView({
+      tableKey: state.tableKey,
+      rGender: state.rGender,
+      rFormat: state.rFormat,
+      rCat: state.rCat,
+    });
+  }
+}
+
 function mountChat() {
   el('chat-container').innerHTML = renderChatShell(state.user);
   refreshChatMessages(true);
@@ -158,9 +225,7 @@ function refreshChatMessages(scrollBottom = false) {
   if (!box) return;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
   box.innerHTML = renderChatMessages(state.chatMessages);
-  if (scrollBottom || nearBottom) {
-    box.scrollTop = box.scrollHeight;
-  }
+  if (scrollBottom || nearBottom) box.scrollTop = box.scrollHeight;
 }
 
 function mountAsk() {
@@ -179,21 +244,17 @@ function mergeBall(ball) {
   const idx = state.balls.findIndex((b) => b.seq === ball.seq);
   if (idx === -1) {
     state.balls.push(ball);
-    if (state.balls.length > 150) {
-      state.balls = state.balls.slice(-150);
-    }
+    if (state.balls.length > 150) state.balls = state.balls.slice(-150);
   } else {
     state.balls[idx] = { ...state.balls[idx], ...ball };
   }
-  if (ball.seq > state.lastSeq) {
-    state.lastSeq = ball.seq;
-  }
+  const prev = state.lastSeqByMatch[state.activeMatchId] || 0;
+  if (ball.seq > prev) state.lastSeqByMatch[state.activeMatchId] = ball.seq;
 }
 
 function setupTabs(containerSelector, tabAttr, panePrefix) {
   const tabs = [...document.querySelectorAll(`${containerSelector} [role="tab"]`)];
   const activate = (tabBtn) => {
-    const key = tabBtn.getAttribute(tabAttr);
     for (const t of tabs) {
       const isActive = t === tabBtn;
       t.classList.toggle('active', isActive);
@@ -223,16 +284,24 @@ function setupTabs(containerSelector, tabAttr, panePrefix) {
   });
 }
 
+function activateMatchTab(tabKey) {
+  const btn = document.querySelector(`.panel-col [data-tab="${tabKey}"]`);
+  if (btn) btn.click();
+}
+
+function activateSideTab(tabKey) {
+  const btn = document.querySelector(`.side-col [data-stab="${tabKey}"]`);
+  if (btn) btn.click();
+}
+
 function openAuthModal(mode = 'login') {
   state.authMode = mode;
   el('auth-error').classList.add('hidden');
   el('auth-modal').classList.remove('hidden');
   const isSignup = mode === 'signup';
-  el('auth-modal-title').textContent = isSignup ? 'Join Krikbuzz Live' : 'Sign in to Krikbuzz Live';
+  el('auth-modal-title').textContent = isSignup ? 'Join Krikbuzz Live 🏏' : 'Sign in to Krikbuzz Live 🏏';
   el('auth-tab-login').classList.toggle('active', !isSignup);
   el('auth-tab-signup').classList.toggle('active', isSignup);
-  el('auth-tab-login').setAttribute('aria-selected', !isSignup ? 'true' : 'false');
-  el('auth-tab-signup').setAttribute('aria-selected', isSignup ? 'true' : 'false');
   el('auth-name-group').classList.toggle('hidden', !isSignup);
   el('auth-submit').textContent = isSignup ? 'Create Fan Account' : 'Log In';
   setTimeout(() => (isSignup ? el('auth-name') : el('auth-email')).focus(), 20);
@@ -242,53 +311,65 @@ function closeAuthModal() {
   el('auth-modal').classList.add('hidden');
 }
 
-async function refreshUserPredictions() {
-  try {
-    const res = await apiFetch(`/api/matches/${MATCH_ID}/predictions`);
-    state.predictions = res.predictions || [];
-  } catch {
-    state.predictions = [];
-  }
+function openPlayerModal(name, teamName, teamShort) {
+  el('player-modal-body').innerHTML = renderPlayerModal({
+    name,
+    teamName,
+    teamShort,
+    scorecard: state.scorecard,
+  });
+  el('player-modal').classList.remove('hidden');
 }
 
-async function refreshLeaderboard() {
-  try {
-    const res = await apiFetch(`/api/matches/${MATCH_ID}/leaderboard`);
-    state.leaderboard = res.leaderboard || [];
-  } catch {
-    // ignore
-  }
+function closePlayerModal() {
+  el('player-modal').classList.add('hidden');
 }
 
-async function hydrateInitialData() {
-  el('loading-state').classList.remove('hidden');
-  el('error-state').classList.add('hidden');
-
+async function refreshMatchesList() {
   try {
-    // Verify stored token if any
-    if (getToken()) {
-      try {
-        const me = await apiFetch('/api/auth/me');
-        state.user = me.user;
-        saveAuth(getToken(), me.user);
-      } catch {
-        clearAuth();
-        state.user = null;
-      }
+    const [mRes, rRes] = await Promise.all([
+      apiFetch('/api/matches'),
+      apiFetch('/api/results?limit=9'),
+    ]);
+    state.matches = mRes.matches || [];
+    state.results = rRes.results || [];
+    renderTicker();
+    if (state.view === 'hub') {
+      el('hub-container').innerHTML = renderHubView({
+        matches: state.matches,
+        results: state.results,
+        filter: state.hubFilter,
+      });
     }
+  } catch {
+    // ignore transient poll failures
+  }
+}
 
+async function openMatch(matchId) {
+  state.activeMatchId = matchId;
+  state.predictError = null;
+  state.askHistory = [];
+  state.xiOpen = false;
+  state.balls = [];
+  state.summaries = [];
+  state.predictions = [];
+  state.leaderboard = [];
+  state.chatMessages = [];
+
+  try {
     const [matchRes, ballsRes, lbRes, chatRes] = await Promise.all([
-      apiFetch(`/api/matches/${MATCH_ID}`),
-      apiFetch(`/api/matches/${MATCH_ID}/balls?since=0`),
-      apiFetch(`/api/matches/${MATCH_ID}/leaderboard`),
-      apiFetch(`/api/matches/${MATCH_ID}/chat?limit=60`),
+      apiFetch(`/api/matches/${matchId}`),
+      apiFetch(`/api/matches/${matchId}/balls?since=0`),
+      apiFetch(`/api/matches/${matchId}/leaderboard`),
+      apiFetch(`/api/matches/${matchId}/chat?limit=60`),
     ]);
 
     state.scorecard = matchRes.scorecard;
     state.summaries = matchRes.summaries || [];
     state.predictions = matchRes.predictions || [];
     state.balls = ballsRes.balls || [];
-    state.lastSeq = Math.max(
+    state.lastSeqByMatch[matchId] = Math.max(
       matchRes.scorecard?.lastSeq || 0,
       ballsRes.lastSeq || 0,
       ...state.balls.map((b) => b.seq)
@@ -298,48 +379,45 @@ async function hydrateInitialData() {
     state.selectedInnings = state.scorecard?.currentInnings || 1;
 
     cacheScorecard(state.scorecard);
-    el('offline-banner').classList.add('hidden');
-    el('loading-state').classList.add('hidden');
-    el('app-shell').classList.remove('hidden');
-
-    renderAll();
     mountChat();
     mountAsk();
-    connectWebSocket();
+    showView('match');
+    connectWebSocket(matchId);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   } catch (err) {
-    // Offline fallback: show cached scorecard if available!
-    const cached = getCachedScorecard();
-    if (cached?.scorecard) {
-      state.scorecard = cached.scorecard;
-      el('offline-banner').classList.remove('hidden');
-      el('loading-state').classList.add('hidden');
-      el('app-shell').classList.remove('hidden');
-      setConnectionStatus('offline', 'OFFLINE');
-      renderAll();
-      mountChat();
-      mountAsk();
-      connectWebSocket();
-      return;
-    }
-
-    el('loading-state').classList.add('hidden');
-    el('error-message').textContent = err.message || 'Unable to connect to Krikbuzz Live.';
-    el('error-state').classList.remove('hidden');
-    setConnectionStatus('offline', 'OFFLINE');
+    showToast(err.message || 'Could not load match.', 'err');
   }
 }
 
-function connectWebSocket() {
-  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+async function refreshUserPredictions() {
+  try {
+    const res = await apiFetch(`/api/matches/${state.activeMatchId}/predictions`);
+    state.predictions = res.predictions || [];
+  } catch {
+    state.predictions = [];
+  }
+}
+
+function connectWebSocket(matchId = state.activeMatchId) {
+  if (state.ws && state.wsMatchId === matchId && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
+  if (state.ws) {
+    const old = state.ws;
+    state.ws = null;
+    old.onclose = null;
+    try { old.close(); } catch {}
+  }
+
   clearTimeout(state.reconnectTimer);
   setConnectionStatus('syncing', 'SYNC');
 
+  const sinceSeq = state.lastSeqByMatch[matchId] || 0;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${proto}//${location.host}/ws?matchId=${encodeURIComponent(MATCH_ID)}&since=${state.lastSeq}`;
+  const wsUrl = `${proto}//${location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${sinceSeq}`;
   const ws = new WebSocket(wsUrl);
   state.ws = ws;
+  state.wsMatchId = matchId;
 
   ws.onopen = () => {
     state.reconnectAttempts = 0;
@@ -347,6 +425,7 @@ function connectWebSocket() {
   };
 
   ws.onmessage = (event) => {
+    if (state.ws !== ws) return;
     let msg;
     try {
       msg = JSON.parse(event.data);
@@ -362,18 +441,21 @@ function connectWebSocket() {
       if (msg.scorecard) {
         state.scorecard = msg.scorecard;
         cacheScorecard(msg.scorecard);
+        // Update ticker snapshot immediately too
+        const m = state.matches.find((x) => x.id === matchId);
+        if (m) m.scorecard = msg.scorecard;
       }
       if (!msg.replay) {
         state.highlightSeq = msg.ball.seq;
-        flashEvent(msg.ball);
-        if (msg.ball.isWicket && state.scorecard) {
-          notifyWicket(msg.ball, state.scorecard);
+        if (state.view === 'match') {
+          showBallOverlay(msg.ball);
+          if (msg.ball.isWicket && state.scorecard) notifyWicket(msg.ball, state.scorecard);
+          renderMatchCentre();
         }
-        // Clear highlight after animation
+        renderTicker();
         setTimeout(() => {
           if (state.highlightSeq === msg.ball.seq) state.highlightSeq = null;
         }, 900);
-        renderAll();
       }
     } else if (msg.type === 'sync_complete') {
       setConnectionStatus('live', 'LIVE');
@@ -383,15 +465,17 @@ function connectWebSocket() {
         cacheScorecard(msg.scorecard);
       }
       if (msg.replayed > 0) {
-        showToast(`Caught up ${msg.replayed} missed ball${msg.replayed === 1 ? '' : 's'}!`, 'ok');
+        showToast(`✅ Caught up ${msg.replayed} missed ball${msg.replayed === 1 ? '' : 's'}!`, 'ok');
       }
-      renderAll();
+      if (state.view === 'match') renderMatchCentre();
     } else if (msg.type === 'commentary') {
       const target = state.balls.find((b) => b.seq === msg.seq);
       if (target) {
         target.commentary = msg.commentary;
         target.commentarySource = msg.source;
-        el('feed-container').innerHTML = renderFeed(state.balls, state.highlightSeq);
+        if (state.view === 'match') {
+          el('feed-container').innerHTML = renderFeed(state.balls, state.highlightSeq);
+        }
       }
     } else if (msg.type === 'chat') {
       if (!state.chatMessages.some((m) => m.id === msg.message.id)) {
@@ -401,37 +485,111 @@ function connectWebSocket() {
       }
     } else if (msg.type === 'leaderboard') {
       state.leaderboard = msg.leaderboard || [];
-      refreshUserPredictions().then(() => renderAll());
+      refreshUserPredictions().then(() => {
+        if (state.view === 'match') renderMatchCentre();
+      });
     } else if (msg.type === 'innings_summary') {
       if (!state.summaries.some((s) => s.innings === msg.summary.innings)) {
         state.summaries.push(msg.summary);
-        renderAll();
-        showToast(`AI Innings ${msg.summary.innings} summary ready!`, 'info');
+        if (state.view === 'match') renderMatchCentre();
+        showToast(`🤖 AI Innings ${msg.summary.innings} summary ready!`, 'info');
       }
     } else if (msg.type === 'cycle_started') {
       state.summaries = [];
       state.predictions = [];
       state.scorecard = msg.scorecard;
-      showToast('New live match started! Predictions are open for Over 1.', 'info');
-      renderAll();
+      showToast('🔄 New live cycle started! Predictions open for Over 1.', 'info');
+      if (state.view === 'match') renderMatchCentre();
     } else if (msg.type === 'presence') {
       el('viewers-count').textContent = String(msg.viewers ?? 0);
       if (state.scorecard) state.scorecard.viewers = msg.viewers;
     } else if (msg.type === 'simulator_state') {
       if (state.scorecard) state.scorecard.simPaused = msg.paused;
-      renderAll();
+      if (state.view === 'match') renderMatchCentre();
     }
   };
 
   ws.onclose = () => {
+    if (state.ws !== ws) return;
     setConnectionStatus('offline', 'RETRY');
     const delay = Math.min(10000, 1000 * Math.pow(1.5, state.reconnectAttempts++));
-    state.reconnectTimer = setTimeout(connectWebSocket, delay);
+    state.reconnectTimer = setTimeout(() => connectWebSocket(matchId), delay);
   };
 
-  ws.onerror = () => {
-    ws.close();
-  };
+  ws.onerror = () => ws.close();
+}
+
+async function hydrateInitialData() {
+  el('loading-state').classList.remove('hidden');
+  el('error-state').classList.add('hidden');
+
+  try {
+    if (getToken()) {
+      try {
+        const me = await apiFetch('/api/auth/me');
+        state.user = me.user;
+        saveAuth(getToken(), me.user);
+      } catch {
+        clearAuth();
+        state.user = null;
+      }
+    }
+
+    await refreshMatchesList();
+    el('loading-state').classList.add('hidden');
+    el('offline-banner').classList.add('hidden');
+
+    // Start live on Match Hub so user sees all 9 matches with flags & live scores immediately!
+    showView('hub');
+    connectWebSocket('demo');
+
+    // Poll live scores across all 9 matches for the hub & ticker strip every 3s
+    clearInterval(state.matchesPollTimer);
+    state.matchesPollTimer = setInterval(refreshMatchesList, 3000);
+  } catch (err) {
+    const cached = getCachedScorecard();
+    if (cached?.scorecard) {
+      state.scorecard = cached.scorecard;
+      el('offline-banner').classList.remove('hidden');
+      el('loading-state').classList.add('hidden');
+      setConnectionStatus('offline', 'OFFLINE');
+      showView('match');
+      connectWebSocket('demo');
+      return;
+    }
+    el('loading-state').classList.add('hidden');
+    el('error-message').textContent = err.message || 'Unable to connect to Krikbuzz Live.';
+    el('error-state').classList.remove('hidden');
+    setConnectionStatus('offline', 'OFFLINE');
+  }
+}
+
+async function submitAskQuestion(question) {
+  if (!question || state.isAsking) return;
+  state.isAsking = true;
+  refreshAskHistory();
+  try {
+    const res = await apiFetch(`/api/matches/${state.activeMatchId}/ask`, {
+      method: 'POST',
+      body: { question },
+    });
+    state.askHistory.push({
+      question,
+      answer: res.answer,
+      refused: Boolean(res.refused),
+      source: res.source,
+    });
+  } catch (err) {
+    state.askHistory.push({
+      question,
+      answer: err.message || 'Unable to query match assistant right now.',
+      refused: true,
+      source: 'error',
+    });
+  } finally {
+    state.isAsking = false;
+    refreshAskHistory();
+  }
 }
 
 function bindEvents() {
@@ -439,6 +597,34 @@ function bindEvents() {
   setupTabs('.side-col .tabs', 'data-stab', 'spane');
 
   el('retry-btn').addEventListener('click', hydrateInitialData);
+  el('brand-home-btn').addEventListener('click', () => showView('hub'));
+  el('back-to-hub').addEventListener('click', () => showView('hub'));
+
+  // Primary top nav
+  document.querySelectorAll('.nav-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-view');
+      if (target === 'match' && !state.scorecard) {
+        openMatch(state.activeMatchId);
+      } else {
+        showView(target);
+      }
+    });
+  });
+
+  // Mobile bottom nav
+  document.querySelectorAll('.bnav-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const target = btn.getAttribute('data-bnav');
+      if (target === 'hub') return showView('hub');
+      if (target === 'rankings') return showView('rankings');
+      if (!state.scorecard) await openMatch(state.activeMatchId);
+      else showView('match');
+      if (target === 'live') activateMatchTab('feed');
+      if (target === 'scorecard') activateMatchTab('scorecard');
+      if (target === 'chat') activateSideTab('chat');
+    });
+  });
 
   el('notif-toggle').addEventListener('click', async () => {
     const res = await toggleWicketAlerts();
@@ -452,7 +638,7 @@ function bindEvents() {
       state.user = null;
       state.predictions = [];
       mountChat();
-      renderAll();
+      renderCurrentView();
       showToast('Signed out.', 'info');
     } else {
       openAuthModal('login');
@@ -463,9 +649,15 @@ function bindEvents() {
   el('auth-modal').addEventListener('click', (e) => {
     if (e.target === el('auth-modal')) closeAuthModal();
   });
+  el('player-modal').addEventListener('click', (e) => {
+    if (e.target === el('player-modal') || e.target.closest('#player-modal-close')) {
+      closePlayerModal();
+    }
+  });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !el('auth-modal').classList.contains('hidden')) {
+    if (e.key === 'Escape') {
       closeAuthModal();
+      closePlayerModal();
     }
   });
 
@@ -492,10 +684,12 @@ function bindEvents() {
       saveAuth(res.token, res.user);
       state.user = res.user;
       closeAuthModal();
-      await refreshUserPredictions();
-      mountChat();
-      renderAll();
-      showToast(`Welcome, ${res.user.name}!`, 'ok');
+      if (state.scorecard) {
+        await refreshUserPredictions();
+        mountChat();
+      }
+      renderCurrentView();
+      showToast(`🎉 Welcome, ${res.user.name}!`, 'ok');
     } catch (err) {
       errBox.textContent = err.message;
       errBox.classList.remove('hidden');
@@ -504,8 +698,65 @@ function bindEvents() {
     }
   });
 
-  // Event delegation for dynamic buttons inside app-shell
-  el('app-shell').addEventListener('click', async (e) => {
+  // Global delegated click handler
+  document.body.addEventListener('click', async (e) => {
+    const matchBtn = e.target.closest('[data-select-match]');
+    if (matchBtn) {
+      openMatch(matchBtn.getAttribute('data-select-match'));
+      return;
+    }
+
+    const filterBtn = e.target.closest('[data-hub-filter]');
+    if (filterBtn) {
+      state.hubFilter = filterBtn.getAttribute('data-hub-filter');
+      renderCurrentView();
+      return;
+    }
+
+    const tblBtn = e.target.closest('[data-table-key]');
+    if (tblBtn) {
+      state.tableKey = tblBtn.getAttribute('data-table-key');
+      renderCurrentView();
+      return;
+    }
+
+    const rgBtn = e.target.closest('[data-rgender]');
+    if (rgBtn) {
+      state.rGender = rgBtn.getAttribute('data-rgender');
+      renderCurrentView();
+      return;
+    }
+
+    const rfBtn = e.target.closest('[data-rformat]');
+    if (rfBtn) {
+      state.rFormat = rfBtn.getAttribute('data-rformat');
+      renderCurrentView();
+      return;
+    }
+
+    const rcBtn = e.target.closest('[data-rcat]');
+    if (rcBtn) {
+      state.rCat = rcBtn.getAttribute('data-rcat');
+      renderCurrentView();
+      return;
+    }
+
+    const playerBtn = e.target.closest('[data-player-name]');
+    if (playerBtn) {
+      openPlayerModal(
+        playerBtn.getAttribute('data-player-name'),
+        playerBtn.getAttribute('data-player-team'),
+        playerBtn.getAttribute('data-player-short')
+      );
+      return;
+    }
+
+    if (e.target.closest('#xi-toggle-btn')) {
+      state.xiOpen = !state.xiOpen;
+      el('conditions-section').innerHTML = renderConditionsCard(state.scorecard, state.xiOpen);
+      return;
+    }
+
     const authTrigger = e.target.closest('[data-open-auth]');
     if (authTrigger) {
       e.preventDefault();
@@ -528,16 +779,16 @@ function bindEvents() {
       state.predictError = null;
       bucketBtn.disabled = true;
       try {
-        const res = await apiFetch(`/api/matches/${MATCH_ID}/predictions`, {
+        const res = await apiFetch(`/api/matches/${state.activeMatchId}/predictions`, {
           method: 'POST',
           body: { innings, over, bucket },
         });
         state.predictions.push(res.prediction);
-        showToast(`Locked ${bucket} runs for Innings ${innings}, Over ${over}!`, 'ok');
-        renderAll();
+        showToast(`🎯 Locked ${bucket} runs for Inn ${innings}, Ov ${over}!`, 'ok');
+        renderMatchCentre();
       } catch (err) {
         state.predictError = err.message;
-        renderAll();
+        renderMatchCentre();
       }
       return;
     }
@@ -548,7 +799,7 @@ function bindEvents() {
       adminBtn.disabled = true;
       try {
         if (action === 'pause' || action === 'resume' || action === 'next-over') {
-          await apiFetch(`/api/matches/${MATCH_ID}/simulator`, {
+          await apiFetch(`/api/matches/${state.activeMatchId}/simulator`, {
             method: 'POST',
             body: { action },
           });
@@ -562,7 +813,7 @@ function bindEvents() {
                 : action === 'wicket'
                   ? { isWicket: true, wicketType: 'bowled' }
                   : {};
-          await apiFetch(`/api/matches/${MATCH_ID}/simulate`, {
+          await apiFetch(`/api/matches/${state.activeMatchId}/simulate`, {
             method: 'POST',
             body: payload,
           });
@@ -608,21 +859,18 @@ function bindEvents() {
     }
   });
 
-  // Delegated form submissions for Chat and Ask
-  el('app-shell').addEventListener('submit', async (e) => {
+  // Delegated form submissions
+  document.body.addEventListener('submit', async (e) => {
     if (e.target.id === 'chat-form') {
       e.preventDefault();
-      if (!state.user) {
-        openAuthModal('login');
-        return;
-      }
+      if (!state.user) return openAuthModal('login');
       const input = el('chat-input');
       const alertBox = el('chat-alert');
       const text = input.value.trim();
       if (!text) return;
       alertBox.classList.add('hidden');
       try {
-        const res = await apiFetch(`/api/matches/${MATCH_ID}/chat`, {
+        const res = await apiFetch(`/api/matches/${state.activeMatchId}/chat`, {
           method: 'POST',
           body: { text },
         });
@@ -634,9 +882,9 @@ function bindEvents() {
       } catch (err) {
         const prefix =
           err.status === 422
-            ? 'Blocked by AI moderation (422): '
+            ? '🛡️ Blocked by AI moderation (422): '
             : err.status === 429
-              ? 'Rate limit (429): '
+              ? '⏳ Rate limit (429): '
               : '';
         alertBox.textContent = `${prefix}${err.message}`;
         alertBox.classList.remove('hidden');
@@ -653,7 +901,7 @@ function bindEvents() {
 
   window.addEventListener('online', () => {
     el('offline-banner').classList.add('hidden');
-    connectWebSocket();
+    connectWebSocket(state.activeMatchId);
   });
   window.addEventListener('offline', () => {
     el('offline-banner').classList.remove('hidden');
@@ -661,35 +909,6 @@ function bindEvents() {
   });
 }
 
-async function submitAskQuestion(question) {
-  if (!question || state.isAsking) return;
-  state.isAsking = true;
-  refreshAskHistory();
-  try {
-    const res = await apiFetch(`/api/matches/${MATCH_ID}/ask`, {
-      method: 'POST',
-      body: { question },
-    });
-    state.askHistory.push({
-      question,
-      answer: res.answer,
-      refused: Boolean(res.refused),
-      source: res.source,
-    });
-  } catch (err) {
-    state.askHistory.push({
-      question,
-      answer: err.message || 'Unable to query match assistant right now.',
-      refused: true,
-      source: 'error',
-    });
-  } finally {
-    state.isAsking = false;
-    refreshAskHistory();
-  }
-}
-
-// Register PWA Service Worker for offline scorecard support
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {});

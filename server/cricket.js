@@ -247,6 +247,12 @@ function buildInningsSummary(balls, battingTeam, bowlingTeam, oversPerInnings) {
   const totalFours = batting.reduce((s, b) => s + b.fours, 0);
   const totalSixes = batting.reduce((s, b) => s + b.sixes, 0);
 
+  let cumulativeRuns = 0;
+  const worm = overs.map((o) => {
+    cumulativeRuns += o.runs;
+    return { over: o.over, runs: cumulativeRuns, wickets: o.wickets };
+  });
+
   return {
     battingTeam,
     bowlingTeam,
@@ -262,6 +268,7 @@ function buildInningsSummary(balls, battingTeam, bowlingTeam, oversPerInnings) {
     batting,
     bowling,
     oversSummary: overs,
+    worm,
     fallOfWickets,
     partnership: {
       runs: currentPartnershipRuns,
@@ -276,6 +283,35 @@ function buildInningsSummary(balls, battingTeam, bowlingTeam, oversPerInnings) {
     topScorer,
     topBowler,
   };
+}
+
+/**
+ * Estimates live win probability (0-100%) for Team A and Team B from match state.
+ */
+function computeWinProbability(status, currentInnings, inn1, inn2, target, ballsRemaining, oversPerInnings) {
+  if (status === 'completed') {
+    if (inn2.runs >= target) return { teamA: 0, teamB: 100 };
+    if (inn2.runs === inn1.runs) return { teamA: 50, teamB: 50 };
+    return { teamA: 100, teamB: 0 };
+  }
+  if (currentInnings === 1) {
+    const parRate = 9.0;
+    const progress = Math.max(0.08, inn1.legalBalls / (oversPerInnings * 6));
+    const rateEdge = (inn1.runRate - parRate) * 2.2 * Math.min(1, progress * 1.6);
+    const wicketPenalty = inn1.wickets * 5.2;
+    const rawA = Math.round(52 + rateEdge - wicketPenalty);
+    const teamA = Math.max(15, Math.min(88, rawA));
+    return { teamA, teamB: 100 - teamA };
+  }
+  // Innings 2 chase
+  const needed = Math.max(0, target - inn2.runs);
+  const bRem = Math.max(1, ballsRemaining ?? oversPerInnings * 6);
+  const rrr = (needed / bRem) * 6;
+  const wktsLeft = Math.max(0, 10 - inn2.wickets);
+  const pressure = (rrr - 9.2) * 5.5 - (wktsLeft - 6) * 6.5;
+  const rawB = Math.round(50 - pressure);
+  const teamB = Math.max(4, Math.min(96, rawB));
+  return { teamA: 100 - teamB, teamB };
 }
 
 function formatBallBadge(runs, extraType, extraRuns, isWicket) {
@@ -386,6 +422,16 @@ function computeScorecard(match, allCycleBalls) {
       (a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded
     )[0] || null;
 
+  const winProb = computeWinProbability(
+    status,
+    currentInnings,
+    inn1,
+    inn2,
+    target,
+    ballsRemaining,
+    oversPerInnings
+  );
+
   return {
     matchId: match.id,
     title: match.title,
@@ -399,6 +445,7 @@ function computeScorecard(match, allCycleBalls) {
     cycle: Number(allCycleBalls[0]?.cycle || match.currentCycle || 1),
     status,
     result,
+    winProb,
     currentInnings,
     battingTeam: active.battingTeam,
     bowlingTeam: active.bowlingTeam,
