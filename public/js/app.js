@@ -1,4 +1,5 @@
 import {
+  API_BASE,
   apiFetch,
   getStoredUser,
   getToken,
@@ -431,8 +432,10 @@ function connectWebSocket(matchId = state.activeMatchId) {
   setConnectionStatus('syncing', 'SYNC');
 
   const sinceSeq = state.lastSeqByMatch[matchId] || 0;
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${proto}//${location.host}/ws?matchId=${encodeURIComponent(matchId)}&since=${sinceSeq}`;
+  const wsBase = API_BASE
+    ? API_BASE.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+    : `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}`;
+  const wsUrl = `${wsBase}/ws?matchId=${encodeURIComponent(matchId)}&since=${sinceSeq}`;
   const ws = new WebSocket(wsUrl);
   state.ws = ws;
   state.wsMatchId = matchId;

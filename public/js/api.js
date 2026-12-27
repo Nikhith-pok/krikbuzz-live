@@ -57,6 +57,11 @@ export function getCachedScorecard() {
   }
 }
 
+export const API_BASE =
+  typeof location !== 'undefined' && location.hostname.endsWith('.vercel.app')
+    ? 'https://krikbuzz-live-3snq.onrender.com'
+    : '';
+
 export async function apiFetch(path, options = {}) {
   const token = getToken();
   const headers = {
@@ -65,7 +70,7 @@ export async function apiFetch(path, options = {}) {
     ...(options.headers || {}),
   };
 
-  const res = await fetch(path, {
+  const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers,
     body: options.body ? JSON.stringify(options.body) : undefined,
