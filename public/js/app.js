@@ -23,14 +23,25 @@ import {
   renderAskShell,
   renderAskHistory,
   renderPlayerModal,
+  renderSchedulesView,
   renderRankingsView,
 } from './components.js';
 import { isEnabled as alertsEnabled, toggleWicketAlerts, notifyWicket } from './notifications.js';
 import { startVoiceCapture } from './voice.js';
 
+function loadReminders() {
+  try {
+    return JSON.parse(localStorage.getItem('krikbuzz_reminders') || '{}');
+  } catch {
+    return {};
+  }
+}
+
 const state = {
-  view: 'hub', // 'hub' | 'match' | 'rankings'
+  view: 'hub', // 'hub' | 'match' | 'schedules' | 'rankings'
   hubFilter: 'all',
+  scheduleFilter: 'all',
+  reminders: loadReminders(),
   tableKey: 'wtc',
   rGender: 'men',
   rFormat: 't20i',
@@ -131,6 +142,7 @@ function syncNavHighlight() {
     const key = b.getAttribute('data-bnav');
     const active =
       (state.view === 'hub' && key === 'hub') ||
+      (state.view === 'schedules' && key === 'schedules') ||
       (state.view === 'rankings' && key === 'rankings') ||
       (state.view === 'match' && key === 'live');
     b.classList.toggle('active', active);
@@ -141,6 +153,7 @@ function showView(view) {
   state.view = view;
   el('view-hub').classList.toggle('hidden', view !== 'hub');
   el('view-match').classList.toggle('hidden', view !== 'match');
+  el('view-schedules').classList.toggle('hidden', view !== 'schedules');
   el('view-rankings').classList.toggle('hidden', view !== 'rankings');
   syncNavHighlight();
   renderCurrentView();
@@ -205,6 +218,11 @@ function renderCurrentView() {
     });
   } else if (state.view === 'match') {
     renderMatchCentre();
+  } else if (state.view === 'schedules') {
+    el('schedules-container').innerHTML = renderSchedulesView({
+      filter: state.scheduleFilter,
+      reminders: state.reminders,
+    });
   } else if (state.view === 'rankings') {
     el('rankings-container').innerHTML = renderRankingsView({
       tableKey: state.tableKey,
@@ -600,7 +618,7 @@ function bindEvents() {
   el('brand-home-btn').addEventListener('click', () => showView('hub'));
   el('back-to-hub').addEventListener('click', () => showView('hub'));
 
-  // Primary top nav
+    // Primary top nav
   document.querySelectorAll('.nav-pill').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.getAttribute('data-view');
@@ -617,11 +635,11 @@ function bindEvents() {
     btn.addEventListener('click', async () => {
       const target = btn.getAttribute('data-bnav');
       if (target === 'hub') return showView('hub');
+      if (target === 'schedules') return showView('schedules');
       if (target === 'rankings') return showView('rankings');
       if (!state.scorecard) await openMatch(state.activeMatchId);
       else showView('match');
       if (target === 'live') activateMatchTab('feed');
-      if (target === 'scorecard') activateMatchTab('scorecard');
       if (target === 'chat') activateSideTab('chat');
     });
   });
@@ -710,6 +728,50 @@ function bindEvents() {
     if (filterBtn) {
       state.hubFilter = filterBtn.getAttribute('data-hub-filter');
       renderCurrentView();
+      return;
+    }
+
+    const schFilterBtn = e.target.closest('[data-sch-filter]');
+    if (schFilterBtn) {
+      state.scheduleFilter = schFilterBtn.getAttribute('data-sch-filter');
+      renderCurrentView();
+      return;
+    }
+
+    const remindBtn = e.target.closest('[data-remind-id]');
+    if (remindBtn) {
+      const id = remindBtn.getAttribute('data-remind-id');
+      state.reminders[id] = !state.reminders[id];
+      try {
+        localStorage.setItem('krikbuzz_reminders', JSON.stringify(state.reminders));
+      } catch {}
+      showToast(
+        state.reminders[id] ? '🔔 Match reminder saved!' : 'Reminder removed.',
+        state.reminders[id] ? 'ok' : 'info'
+      );
+      renderCurrentView();
+      return;
+    }
+
+    const quickFanBtn = e.target.closest('[data-quick-fan]');
+    if (quickFanBtn) {
+      quickFanBtn.disabled = true;
+      try {
+        const res = await apiFetch('/api/auth/login', {
+          method: 'POST',
+          body: { email: 'arjun@krikbuzz.live', password: 'FanPass@123' },
+        });
+        saveAuth(res.token, res.user);
+        state.user = res.user;
+        await refreshUserPredictions();
+        mountChat();
+        renderCurrentView();
+        showToast(`⚡ Signed in as ${res.user.name}!`, 'ok');
+      } catch (err) {
+        showToast(err.message || 'Quick login failed.', 'err');
+      } finally {
+        quickFanBtn.disabled = false;
+      }
       return;
     }
 

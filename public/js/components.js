@@ -5,6 +5,7 @@ import {
   WTC_TABLE,
   LEAGUE_TABLES,
   PLAYER_RANKINGS,
+  UPCOMING_SCHEDULES,
   buildPlayerCareer,
 } from './data.js';
 
@@ -741,12 +742,24 @@ export function renderChatShell(user) {
     </div>
     <div id="chat-alert" class="inline-alert hidden" role="alert"></div>
     <div id="chat-messages" class="messages-scroll" role="log" aria-live="polite" aria-label="Fan chat messages"></div>
-    <form id="chat-form" class="composer">
-      <input id="chat-input" type="text" maxlength="500" placeholder="${user ? 'React to the match...' : 'Sign in to join fan chat...'}" ${user ? '' : 'disabled'} aria-label="Chat message">
-      <button id="chat-send" class="btn btn-primary btn-sm" type="submit" ${user ? '' : 'data-open-auth="true"'}>
-        ${user ? 'Send' : 'Sign In'}
-      </button>
-    </form>
+    ${
+      user
+        ? `
+      <form id="chat-form" class="composer">
+        <input id="chat-input" type="text" maxlength="500" placeholder="React to the match as ${escapeHtml(user.name)}..." aria-label="Chat message">
+        <button id="chat-send" class="btn btn-primary btn-sm" type="submit">Send</button>
+      </form>
+    `
+        : `
+      <div class="chat-signin-bar">
+        <span>Sign in to post in live chat</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-primary btn-sm" type="button" data-quick-fan="true">⚡ 1-Click Fan</button>
+          <button class="btn btn-sm" type="button" data-open-auth="true">Sign In</button>
+        </div>
+      </div>
+    `
+    }
     <div class="helper-line">5 messages per 10s. Abusive language is blocked by AI moderation (HTTP 422).</div>
   `;
 }
@@ -1027,5 +1040,71 @@ export function renderRankingsView({ tableKey, rGender, rFormat, rCat }) {
         </table>
       </div>
     </div>
+  `;
+}
+
+export function renderSchedulesView({ filter, reminders }) {
+  const filters = [
+    { key: 'all', label: '🌐 All Upcoming' },
+    { key: 'men', label: "🏆 Men's Intl" },
+    { key: 'women', label: "👑 Women's Intl" },
+    { key: 'league', label: '🔥 T20 Leagues' },
+    { key: 'classic', label: '🎯 ODI & Test' },
+  ];
+
+  const list = UPCOMING_SCHEDULES.filter((s) => filter === 'all' || s.category === filter);
+
+  const cards =
+    list.length === 0
+      ? `<div class="card empty-state">No upcoming fixtures in this category.</div>`
+      : list
+          .map((s) => {
+            const reminded = Boolean(reminders[s.id]);
+            return `
+            <article class="schedule-card">
+              <div class="schedule-top">
+                <span class="schedule-date">📅 ${escapeHtml(s.dateLabel)}</span>
+                <span class="chip chip-ai">${escapeHtml(s.format)}</span>
+              </div>
+              <div style="font-size:0.78rem;color:#c4b5fd;font-weight:600;">${escapeHtml(s.series)}</div>
+              <div class="schedule-teams">
+                <span>${getFlag(s.teamAShort)} ${escapeHtml(s.teamAShort)}</span>
+                <span class="schedule-vs">VS</span>
+                <span>${escapeHtml(s.teamBShort)} ${getFlag(s.teamBShort)}</span>
+              </div>
+              <div style="font-size:0.78rem;color:#ddd6fe;">
+                ${escapeHtml(s.teamA)} vs ${escapeHtml(s.teamB)}
+              </div>
+              <div class="schedule-foot">
+                <span>🏟️ ${escapeHtml(s.venue)}</span>
+                <button class="btn btn-sm ${reminded ? 'btn-primary' : ''}" data-remind-id="${escapeHtml(s.id)}" type="button">
+                  ${reminded ? '✅ Reminded' : '🔔 Remind'}
+                </button>
+              </div>
+            </article>
+          `;
+          })
+          .join('');
+
+  return `
+    <div class="hub-hero">
+      <div>
+        <h1>📅 Upcoming Cricket Schedule</h1>
+        <p>International tours, Women's series, TATA IPL, BBL &amp; SA20 fixtures in IST — tap Remind to save alerts.</p>
+      </div>
+      <div class="hero-meta-badges">
+        <span class="chip chip-ai">🗓️ ${UPCOMING_SCHEDULES.length} Fixtures</span>
+      </div>
+    </div>
+
+    <div class="filter-bar" role="tablist" aria-label="Filter schedules">
+      ${filters
+        .map(
+          (f) => `<button class="filter-chip ${filter === f.key ? 'active' : ''}" data-sch-filter="${f.key}" type="button">${f.label}</button>`
+        )
+        .join('')}
+    </div>
+
+    <div class="schedule-grid">${cards}</div>
   `;
 }
