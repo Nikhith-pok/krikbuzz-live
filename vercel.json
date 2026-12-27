@@ -1,0 +1,11 @@
+{
+  "outputDirectory": "public",
+  "framework": null,
+  "buildCommand": "",
+  "rewrites": [
+    {
+      "source": "/((?!js/|manifest\\.json|sw\\.js|icon\\.svg|styles\\.css).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

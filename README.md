@@ -1,6 +1,148 @@
-# Krikbuzz Live — Real-Time Cricket Match Centre with AI
+<div align="center">
 
-A zero-dependency, mobile-first real-time cricket match centre built for Node.js 22.5+/24+ (`node:sqlite` + native RFC 6455 WebSocket hub + PWA frontend).
+# Krikbuzz Live
+
+**Zero-dependency, mobile-first real-time cricket match centre with a native RFC 6455 WebSocket hub, SQLite WAL storage, predictions, AI-moderated fan chat, and grounded commentary.**
+
+[![Live App & API — Render](https://img.shields.io/badge/Live_App-Render-46E3B7?style=for-the-badge&logo=render&logoColor=black)](https://krikbuzz-live-3snq.onrender.com/)
+[![Node.js 22.5+](https://img.shields.io/badge/Node.js-22.5+_/_24+-339933?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-7C3AED?style=for-the-badge)](package.json)
+[![SQLite WAL](https://img.shields.io/badge/SQLite-node:sqlite-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
+[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white)](Dockerfile)
+
+<p>
+  <a href="https://krikbuzz-live-3snq.onrender.com/"><strong>Live App (Render)</strong></a> ·
+  <a href="https://krikbuzz-live-3snq.onrender.com/api/health"><strong>API Health</strong></a> ·
+  <a href="#system-architecture"><strong>Architecture</strong></a> ·
+  <a href="ARCHITECTURE.md"><strong>ARCHITECTURE.md</strong></a> ·
+  <a href="#quick-start"><strong>Quick Start</strong></a> ·
+  <a href="#api-contract"><strong>API Docs</strong></a>
+</p>
+
+</div>
+
+---
+
+## Screenshots
+
+### Multi-Match Centre (9 Simultaneous Live Matches)
+> Browse Men's & Women's Internationals, TATA IPL, BBL, SA20, WPL, and Test matches with live CRR and one-click match switching.
+
+![Krikbuzz Live Match Centre](docs/screenshots/match-centre.png)
+
+<details open>
+<summary><strong>More Views — Live Match &amp; Tables / ICC Rankings</strong></summary>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Live Match, Over Tape, Win Probability &amp; AI Chat</strong>
+      <br /><br />
+      <img src="docs/screenshots/live-match.png" alt="Live Match Scoreboard and AI Fan Chat" width="100%" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Points Tables &amp; ICC Rankings</strong>
+      <br /><br />
+      <img src="docs/screenshots/tables-rankings.png" alt="Points Tables and ICC Rankings" width="100%" />
+    </td>
+  </tr>
+</table>
+
+</details>
+
+---
+
+## System Architecture
+
+Zero external npm runtime dependencies — everything runs directly on Node.js 22.5+/24+ built-ins (`node:http`, `node:sqlite`, `node:crypto`, `node:net`).
+
+```mermaid
+flowchart TB
+    subgraph Client ["Frontend (public/ — Zero-Build PWA)"]
+        UI["Match Centre UI<br/>9 Live Matches · Scorecard · Predict · Chat · Ask AI"]
+        WS_C["WebSocket Client<br/>Auto-reconnect + since=seq tracking"]
+        SW["Service Worker (sw.js)<br/>Offline shell & cached scorecard"]
+    end
+
+    subgraph Edge ["Deployment"]
+        VERCEL["Vercel CDN (optional)<br/>Static public/ -> Render API/WS"]
+        RENDER["Render (Docker / Node 22)<br/>Serves public/ + /api + /ws"]
+    end
+
+    subgraph Server ["Zero-Dependency Node.js Server (server/)"]
+        HTTP["index.js<br/>REST API & Static File Server"]
+        WS_S["ws-server.js + hub.js<br/>Native RFC 6455 WebSocket Hub"]
+        SIM["simulator.js<br/>9 Concurrent Live Matches"]
+        CRICKET["cricket.js<br/>Scorecard & Facts Sheet Engine"]
+        AI["ai.js<br/>Gemini 2.5 Flash + Deterministic Guardrails"]
+        RL["ratelimit.js + auth.js<br/>5 msgs/10s + scrypt/JWT RBAC"]
+    end
+
+    subgraph Data ["Persistence & Scaling"]
+        DB[("SQLite WAL (node:sqlite)<br/>Monotonic seq + UNIQUE constraints")]
+        REDIS[("Redis RESP2 Pub/Sub (Optional)<br/>Multi-instance WS bridge")]
+    end
+
+    VERCEL -.->|Static assets| UI
+    UI -->|HTTPS REST| HTTP
+    WS_C <-->|WSS live & replay| WS_S
+    RENDER --> HTTP
+    RENDER --> WS_S
+    SIM -->|Persist ball| DB
+    SIM -->|Broadcast| WS_S
+    HTTP --> RL
+    HTTP --> CRICKET
+    HTTP --> AI
+    HTTP --> DB
+    WS_S <-->|"Replay query (seq > since)"| DB
+    WS_S <-.->|When REDIS_URL set| REDIS
+```
+
+---
+
+## WebSocket Zero-Gap Replay Flow
+
+```mermaid
+sequenceDiagram
+    participant C as Client (app.js)
+    participant H as Hub (hub.js)
+    participant DB as SQLite WAL
+
+    Note over C: Connection dropped at lastSeq
+    C->>H: Connect /ws?matchId=demo&since=lastSeq
+    activate H
+    Note over H: Set client to syncing state<br/>Buffer live balls in pendingLive[]
+
+    H->>DB: SELECT * FROM balls WHERE match_id=? AND seq > ? ORDER BY seq ASC
+    DB-->>H: Missed deliveries
+
+    loop Ordered Catch-Up
+        H-->>C: ball { replay: true, seq }
+    end
+
+    Note over H: Sort & drain pendingLive[] where seq > lastSentSeq
+    H-->>C: sync_complete { lastSeq, replayed }
+    Note over H: Switch client to live state
+    deactivate H
+```
+
+---
+
+## Grounded AI Pipeline
+
+```mermaid
+flowchart LR
+    Q["User Question<br/>(Text or Voice en-IN)"] --> GATE{"Pre-LLM<br/>Refusal Gate"}
+    GATE -->|Weather, career, odds,<br/>ball speed, future| REFUSE["Explicit Refusal"]
+    GATE -->|In-scope| FACTS["buildFactsSheet()<br/>from SQLite balls"]
+    FACTS --> LLM["Gemini 2.5 Flash<br/>(Optional GEMINI_API_KEY)"]
+    LLM --> VERIFY{"verifyNumbersGrounded()"}
+    VERIFY -->|All numbers verified| ANS["Grounded Answer"]
+    VERIFY -->|Ungrounded number or<br/>no API key| FALLBACK["Deterministic Grounded<br/>Fallback Engine"]
+    FALLBACK --> ANS
+```
+
+---
 
 ## Quick Start
 
@@ -9,7 +151,7 @@ node server/index.js
 ```
 
 Open **http://localhost:3000** in your browser.
-*(No `npm install` required — runs on Node built-ins alone!)*
+*(No `npm install` required — runs on Node.js 22.5+/24+ built-ins alone!)*
 
 ### Optional Environment Variables (`.env`)
 Copy `.env.example` to `.env` to customize:
@@ -17,6 +159,8 @@ Copy `.env.example` to `.env` to customize:
 - `GEMINI_API_KEY=` — Enables Gemini (`gemini-2.5-flash`) for ball commentary, Ask the Match Q&A, chat moderation, and innings summaries. **Even without an API key, every AI feature runs cleanly via the deterministic grounded engine and safety guardrails.**
 - `REDIS_URL=redis://localhost:6379` — Enables zero-dependency RESP2 pub/sub cross-instance WebSocket fan-out (G1). See `docker-compose.yml` for a 2-instance setup.
 - `ADMIN_EMAIL=admin@krikbuzz.live` / `ADMIN_PASSWORD=Admin@123` — Seeded admin account.
+
+---
 
 ## Run Tests
 
@@ -26,10 +170,40 @@ node tests/contract.test.js      # Full API contract test suite
 node tests/load-ws.test.js       # 50 concurrent WebSocket fan-out (<1s) + reconnect replay test
 ```
 
+---
+
+## Test Logins
+
+| Role | Email | Password | Capabilities |
+| --- | --- | --- | --- |
+| **Admin** | `admin@krikbuzz.live` | `Admin@123` | All fan features + `POST /api/matches/:id/simulate`, pause/resume/next-over |
+| **Fan (Quick 1-Click)** | `arjun@krikbuzz.live` | `FanPass@123` | Over predictions, leaderboard, moderated fan chat, Ask the Match |
+| **Fan (Sign Up)** | *Any new email* | *Min 6 chars* | Server always enforces `role: "fan"` on `/api/auth/signup` |
+
+---
+
+## Feature Status
+
+| Requirement | Status | Implementation |
+| --- | --- | --- |
+| **M1 Auth & RBAC (`fan` / `admin`)** | ✅ Complete | `server/auth.js` (`scrypt` + HMAC-SHA256 JWT), `401`/`403` enforced on server |
+| **M2 Sequenced live feed & scorecard** | ✅ Complete | `server/cricket.js` + `server/db.js` (legal-balls-only overs, CRR, RRR, extras, FOW) |
+| **M3 WebSocket fan-out (<1s) & replay** | ✅ Complete | `server/ws-server.js` + `server/hub.js` (50 clients: avg 27ms, ordered `?since=<seq>` replay) |
+| **M4 Over predictions & leaderboard** | ✅ Complete | `0-5`, `6-10`, `11+`, locked at over start, `UNIQUE` constraint, `10`/`3`/`0` auto-scoring |
+| **M5 Fan chat, rate limit & AI mod** | ✅ Complete | 5 msgs / 10s (`429`), AI + guardrail moderation (`422`) before save/broadcast |
+| **M6 AI commentary & grounded Q&A** | ✅ Complete | Non-blocking ball commentary; `buildFactsSheet` + numeric verifier + refusal guardrail |
+| **M7 Mobile-first UI & accessibility** | ✅ Complete | Purple/violet/lavender Cricbuzz-style PWA, loading/error/offline states, ARIA & keyboard tabs |
+| **G1 Redis pub/sub scaling (2 nodes)** | ✅ Complete | Zero-dep RESP2 bridge in `server/hub.js` + `docker-compose.yml` |
+| **G2 AI innings summary (3 highlights)** | ✅ Complete | Auto-generated & broadcast on innings completion |
+| **Bonus: PWA offline + Wicket alerts + Voice** | ✅ Complete | `public/sw.js`, Web Notification API, Web Speech API (`en-IN`) |
+| **Extra: Multi-match hub, Schedules, Tables** | ✅ Complete | 9 simultaneous live matches, flags, Player Modal, Schedules, WTC/IPL/BBL/SA20/WPL & ICC Rankings |
+
+---
+
 ## API Contract
 
 | Endpoint | Auth | Description |
-|---|---|---|
+| --- | --- | --- |
 | `GET /api/health` | Public | Returns `{ "status": "ok" }` |
 | `POST /api/auth/signup` | Public | `{ email, password, name }` → `{ token, user }` (always assigns `role: "fan"`) |
 | `POST /api/auth/login` | Public | `{ email, password }` → `{ token, user }` |
@@ -37,25 +211,12 @@ node tests/load-ws.test.js       # 50 concurrent WebSocket fan-out (<1s) + recon
 | `GET /api/matches/:id/balls?since=<seq>` | Public | `{ balls: [...] }` strictly after `seq`, ordered by `seq ASC` |
 | `WS /ws?matchId=<id>&since=<seq>` | Public | Replays missed balls in order, then streams live `{ type: "ball", seq }` |
 | `POST /api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`); locks when over starts; 1 per fan per over |
-| `GET /api/matches/:id/leaderboard` | Public | Live ranked prediction leaderboard (10 exact, 3 adjacent) |
+| `GET /api/matches/:id/leaderboard` | Public | Live ranked prediction leaderboard (`10` exact, `3` adjacent) |
 | `POST /api/matches/:id/chat` | Bearer | `{ text }`; 5 msgs / 10s (`429`), AI moderation blocks abuse (`422`) |
 | `POST /api/matches/:id/ask` | Public/Optional | `{ question }` → `{ answer, grounded, refused, source }` |
 | `POST /api/matches/:id/simulate` | Admin only | Simulates next ball (`401` unauth, `403` fan, `201` admin) |
 
-## Feature Checklist
-- **M1 Auth & roles**: scrypt salted hashing, HMAC-SHA256 JWT, server-enforced `fan` & `admin` roles.
-- **M2 Live feed & scorecard**: Monotonic integer `seq`, persistent SQLite WAL storage, legal-balls-only overs (`wides`/`noballs` do not advance overs), accurate CRR/RRR/extras/batting/bowling tables.
-- **M3 Realtime + replay**: Native RFC 6455 WebSocket hub, <100ms fan-out to 50+ clients, ordered catch-up replay with live-event buffering and dedupe.
-- **M4 Predictions & leaderboard**: `0-5`, `6-10`, `11+` buckets, locked at over start, `UNIQUE(match_id, cycle, user_id, innings, over)` anti-double-prediction constraint, auto-scoring (`10`/`3`/`0`) when the over completes, live WS leaderboard updates.
-- **M5 Fan chat**: Realtime broadcast, sliding-window rate limiter (`5 / 10s` → HTTP `429`), AI moderation blocking abuse (`422`) before persistence or broadcast.
-- **M6 AI**: Non-blocking one-line commentary per ball (`commentary` event follows `ball` event asynchronously); grounded "Ask the match" with numeric verifier and explicit refusal for out-of-scope questions.
-- **M7 Product quality**: Mobile-first responsive dark UI, loading skeletons, offline/error states, keyboard arrow tabs, `aria-live` score & chat regions, focus outlines.
-- **G1 Redis pub/sub scaling**: Built-in RESP2 Redis pub/sub bridge (`server/hub.js`) + `docker-compose.yml` for 2 instances.
-- **G2 AI innings summary**: 3 grounded highlights broadcast automatically when an innings completes.
-- **Bonus features**:
-  1. **PWA offline scorecard**: `manifest.json` + `sw.js` Service Worker + cached last scoreboard.
-  2. **Browser wicket notifications**: Bell toggle using Web Notification API.
-  3. **Voice "Ask the match"**: Mic button powered by Web Speech API (`en-IN`).
+---
 
 ## Walkthrough Q&A
 
@@ -79,30 +240,7 @@ Three layers work together:
 
 ---
 
-## Test Logins
-
-| Role | Email | Password | Capabilities |
-|---|---|---|---|
-| **Admin** | `admin@krikbuzz.live` | `Admin@123` | All fan features + `POST /api/matches/:id/simulate`, `simulator` pause/resume/next-over |
-| **Fan (Quick 1-Click)** | `arjun@krikbuzz.live` | `FanPass@123` | Over predictions, leaderboard, moderated fan chat, Ask the Match |
-| **Fan (Sign Up)** | *Any new email* | *Min 6 chars* | Server always enforces `role: "fan"` on `/api/auth/signup` |
-
-## Feature Status
-
-| Requirement | Status | Implementation |
-|---|---|---|
-| M1 Auth & RBAC (`fan` / `admin`) | ✅ Complete | `server/auth.js` (`scrypt` + HMAC-SHA256 JWT), `401`/`403` enforced on server |
-| M2 Sequenced live feed & scorecard | ✅ Complete | `server/cricket.js` + `server/db.js` (legal-balls-only overs, CRR, RRR, extras, FOW) |
-| M3 WebSocket fan-out (<1s) & replay | ✅ Complete | `server/ws-server.js` + `server/hub.js` (50 clients: avg 27ms, ordered `?since=<seq>` replay) |
-| M4 Over predictions & leaderboard | ✅ Complete | `0-5`, `6-10`, `11+`, locked at over start, `UNIQUE` constraint, `10`/`3`/`0` auto-scoring |
-| M5 Fan chat, rate limit & AI mod | ✅ Complete | 5 msgs / 10s (`429`), AI + guardrail moderation (`422`) before save/broadcast |
-| M6 AI commentary & grounded Q&A | ✅ Complete | Non-blocking ball commentary; `buildFactsSheet` + numeric verifier + refusal guardrail |
-| M7 Mobile-first UI & accessibility | ✅ Complete | Purple/violet/lavender Cricbuzz-style PWA, loading/error/offline states, ARIA & keyboard tabs |
-| G1 Redis pub/sub scaling (2 nodes) | ✅ Complete | Zero-dep RESP2 bridge in `server/hub.js` + `docker-compose.yml` |
-| G2 AI innings summary (3 highlights) | ✅ Complete | Auto-generated & broadcast on innings completion |
-| Bonus: PWA offline + Wicket alerts + Voice | ✅ Complete | `public/sw.js`, Web Notification API, Web Speech API (`en-IN`) |
-| Extra: Multi-match hub, Schedules, Tables | ✅ Complete | 9 simultaneous live matches, flags/emojis, Player Modal, Schedules, WTC/IPL/BBL/SA20/WPL & ICC Rankings |
-
 ## AI Usage Log
 - **Architecture, coding, and testing:** Built with AI coding assistance (Gemini Hydrogen / Antigravity) to scaffold the zero-dependency Node.js 24 server, RFC 6455 WebSocket hub, SQLite WAL schema, cricket rules engine, PWA frontend, and automated unit/contract/50-client load tests.
 - **Runtime AI features (`server/ai.js`):** Uses Google Gemini (`gemini-2.5-flash` via REST when `GEMINI_API_KEY` is set) with a deterministic grounded engine and numeric verification fallback for ball commentary, Ask the Match Q&A, chat moderation, and innings summaries.
+- **Deployment & documentation:** AI assistant deployed Render (`render.yaml`) and Vercel (`vercel.json`), captured live deployment screenshots, and added Mermaid architecture/replay/AI diagrams to `README.md`.
