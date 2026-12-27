@@ -76,3 +76,33 @@ Three layers work together:
 1. **Single-node SQLite write lock & single-process WS memory/CPU**: At 100k open sockets, one Node process hits file-descriptor/RAM limits and JSON-serialization fan-out time (~1–3s). Fix: shard WebSocket edge gateways behind an L4/L7 load balancer (e.g., Envoy/NGINX) using Redis pub/sub (or Kafka/NATS) for fan-out, and move authoritative state to Postgres + read replicas.
 2. **Reconnect "thundering herd"**: After a stadium network blip, 100k clients hit `?since=<seq>` at once. Fix: serve historical ball chunks via CDN-cached immutable range snapshots (`/balls?from=1&to=100`), add jittered exponential backoff on reconnects, and cache hot replay windows in Redis sorted sets (`ZRANGEBYSCORE`).
 3. **Per-ball `scorecard` payload size**: Sending full batting/bowling tables inside every ball amplifies egress bandwidth. Fix: send tiny delta ball events (`~250 bytes`) on the hot path and compute the scorecard on the client (or broadcast pre-serialized snapshots once per over).
+
+---
+
+## Test Logins
+
+| Role | Email | Password | Capabilities |
+|---|---|---|---|
+| **Admin** | `admin@krikbuzz.live` | `Admin@123` | All fan features + `POST /api/matches/:id/simulate`, `simulator` pause/resume/next-over |
+| **Fan (Quick 1-Click)** | `arjun@krikbuzz.live` | `FanPass@123` | Over predictions, leaderboard, moderated fan chat, Ask the Match |
+| **Fan (Sign Up)** | *Any new email* | *Min 6 chars* | Server always enforces `role: "fan"` on `/api/auth/signup` |
+
+## Feature Status
+
+| Requirement | Status | Implementation |
+|---|---|---|
+| M1 Auth & RBAC (`fan` / `admin`) | ✅ Complete | `server/auth.js` (`scrypt` + HMAC-SHA256 JWT), `401`/`403` enforced on server |
+| M2 Sequenced live feed & scorecard | ✅ Complete | `server/cricket.js` + `server/db.js` (legal-balls-only overs, CRR, RRR, extras, FOW) |
+| M3 WebSocket fan-out (<1s) & replay | ✅ Complete | `server/ws-server.js` + `server/hub.js` (50 clients: avg 27ms, ordered `?since=<seq>` replay) |
+| M4 Over predictions & leaderboard | ✅ Complete | `0-5`, `6-10`, `11+`, locked at over start, `UNIQUE` constraint, `10`/`3`/`0` auto-scoring |
+| M5 Fan chat, rate limit & AI mod | ✅ Complete | 5 msgs / 10s (`429`), AI + guardrail moderation (`422`) before save/broadcast |
+| M6 AI commentary & grounded Q&A | ✅ Complete | Non-blocking ball commentary; `buildFactsSheet` + numeric verifier + refusal guardrail |
+| M7 Mobile-first UI & accessibility | ✅ Complete | Purple/violet/lavender Cricbuzz-style PWA, loading/error/offline states, ARIA & keyboard tabs |
+| G1 Redis pub/sub scaling (2 nodes) | ✅ Complete | Zero-dep RESP2 bridge in `server/hub.js` + `docker-compose.yml` |
+| G2 AI innings summary (3 highlights) | ✅ Complete | Auto-generated & broadcast on innings completion |
+| Bonus: PWA offline + Wicket alerts + Voice | ✅ Complete | `public/sw.js`, Web Notification API, Web Speech API (`en-IN`) |
+| Extra: Multi-match hub, Schedules, Tables | ✅ Complete | 9 simultaneous live matches, flags/emojis, Player Modal, Schedules, WTC/IPL/BBL/SA20/WPL & ICC Rankings |
+
+## AI Usage Log
+- **Architecture, coding, and testing:** Built with AI coding assistance (Gemini Hydrogen / Antigravity) to scaffold the zero-dependency Node.js 24 server, RFC 6455 WebSocket hub, SQLite WAL schema, cricket rules engine, PWA frontend, and automated unit/contract/50-client load tests.
+- **Runtime AI features (`server/ai.js`):** Uses Google Gemini (`gemini-2.5-flash` via REST when `GEMINI_API_KEY` is set) with a deterministic grounded engine and numeric verification fallback for ball commentary, Ask the Match Q&A, chat moderation, and innings summaries.
